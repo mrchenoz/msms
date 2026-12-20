@@ -230,6 +230,17 @@ UI requirements:
 - Optional single shared password for LAN use.
 - Saved searches as collections.
 
+### Later: tidy names and AI assist (undecided)
+
+Parked until v2 is done. Nothing here is committed to yet.
+
+- Rule-based filename cleaner first, no model: strip `#NN ` prefixes, track numbers, `1080p`, codec tags, `(1)` copies; turn `_` and `.` into spaces; collapse spaces. Preview every change and apply only on approval. Depends on v2 rename.
+- Keep the original filename in the sidecar frontmatter so a rename can be undone.
+- Optional tag suggestions from a tiny embedding model (about 20–30M parameters), matched against existing tags so the vocabulary stays consistent.
+- Optional small LLM for clearer titles and new tags. Candidates: Gemma 3 270M or FunctionGemma 270M fine-tuned on our own messy-to-clean examples; SmolLM2-135M if that's enough; a 1B model as the fallback.
+- Run any model as a separate local process, loaded on demand, so the app stays under its memory target and works without it. Localhost only, no outbound calls; the model file is downloaded once for offline use.
+- Suggestions only: force a fixed output format, show a preview, never rename or tag automatically.
+
 ## 11. Safety
 
 - Resolve every requested path and reject anything outside a configured source root. Cover `..`, absolute paths, encoded separators and symlinks pointing outside.
@@ -284,6 +295,7 @@ media-notes/
 | Markdown dialect | Obsidian-style wikilinks and embeds |
 | MKV handling | Direct play attempt plus download link, no transcoding |
 | Auth | None, localhost by default |
+| AI assist | Undecided. Parked after v2; rule-based cleaner before any model |
 
 ## 16. Build instructions for the coding agent
 
