@@ -229,6 +229,9 @@ UI requirements:
 
 ### v2: manage and polish
 
+> [!note] Progress
+> Done so far: Manage mode on folder pages and "Manage this file" on item pages. Rename and move files and folders, with sidecars and `.vtt` subtitles moving too, and `[[links]]`, embeds and collection `items:` rewritten. Delete goes to the **system trash** via `send2trash` (the user's choice, replacing `.media-notes/trash/`, which is now only the fallback). Never overwrites. Moves are rolled back if one fails part-way. Still to do: upload, live rescan, shared password, saved searches as collections.
+
 - Upload by drag and drop into the current folder.
 - Rename and move media, updating the sidecar and any links that pointed to it.
 - Delete moves to `.media-notes/trash/`, never a hard delete.

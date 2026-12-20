@@ -8,6 +8,7 @@
 #   "markdown-it-py>=3",
 #   "pillow>=10",
 #   "pyyaml>=6",
+#   "send2trash>=1.8",
 # ]
 # ///
 """media-notes: browse, play and annotate a folder of media and Markdown notes.
@@ -37,7 +38,7 @@ from urllib.parse import quote, urlencode, urlparse
 
 import frontmatter
 import yaml
-from fasthtml.common import (A, Button, Datalist, Dialog, Kbd, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
+from fasthtml.common import (A, Button, Datalist, Details, Dialog, Kbd, Summary, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
                              Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
                              Span, Style, Title, Ul, FastHTML)
 from markdown_it import MarkdownIt
@@ -539,6 +540,48 @@ def clean_tag(tag: str) -> str:
     return t
 
 
+def subtitle_files(media: Path) -> list[Path]:
+    """beach.vtt and beach.en.vtt for beach.mp4, but not beach-2.vtt."""
+    stem = media.name.rsplit(".", 1)[0]
+    pat = re.compile(re.escape(stem) + r"(\.[A-Za-z0-9_-]{1,12})?\.vtt", re.I)
+    try:
+        return sorted(p for p in media.parent.iterdir() if pat.fullmatch(p.name) and p.is_file())
+    except OSError:
+        return []
+
+
+def check_name(name: str) -> str:
+    """A single file or folder name typed by the user."""
+    name = str(name).strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise WriteError("A name can't be empty or contain / or \\.")
+    if name.startswith("."):
+        raise WriteError("A name can't start with a dot; those files are hidden from the library.")
+    if len(name.encode()) > 255:
+        raise WriteError("That name is too long.")
+    return name
+
+
+def check_folder(rel: str) -> str:
+    """A destination folder typed by the user, relative to the source root ('' is the top)."""
+    rel = str(rel).strip().strip("/")
+    if not rel:
+        return ""
+    for part in rel.split("/"):
+        check_name(part)
+    if rel.split("/")[0] in (DATA_DIR, SIDECAR_DIR):
+        raise WriteError("That folder is reserved for the app.")
+    return rel
+
+
+def move_path(src: Path, dst: Path):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(src, dst)
+    except OSError:
+        shutil.move(str(src), str(dst))  # across filesystems
+
+
 # ---------------------------------------------------------------- index
 
 SCHEMA = """
@@ -797,6 +840,257 @@ class Library:
         with c:
             c.executemany("UPDATE links SET dst_id=? WHERE rowid=?", updates)
         self.resolver = res
+
+    # -- manage: rename, move, trash
+
+    def _writable_target(self, key: str, is_dir: bool) -> tuple[str, str, Path]:
+        sp = safe_path(self.cfg, key, want="dir" if is_dir else "file")
+        if not sp:
+            raise WriteError(f"{key or 'That item'} no longer exists. Try Rescan.")
+        source, rel, path = sp
+        if not self.cfg.sources[source].writable:
+            raise WriteError(f"The {source} source is read-only.")
+        if not rel:
+            raise WriteError("The top folder can't be renamed, moved or deleted.")
+        if source == "main" and rel.split("/")[0] == SIDECAR_DIR:
+            raise WriteError("The _sidecars folder is managed by the app.")
+        return source, rel, path
+
+    def _companions(self, source: str, rel: str, path: Path) -> list[tuple[Path, str]]:
+        """Files that travel with a media file: (path, suffix after the media name or stem)."""
+        if EXT_KIND.get(PurePosixPath(rel).suffix.lower()) is None:
+            return []
+        out = []
+        sc = path.with_name(path.name + ".md")
+        if sc.is_file():
+            out.append((sc, "@sidecar"))
+        if source != "main":
+            ext = self.cfg.root / SIDECAR_DIR / source / (rel + ".md")
+            if ext.is_file():
+                out.append((ext, "@extsidecar"))
+        stem = path.name.rsplit(".", 1)[0]
+        out += [(p, p.name[len(stem):]) for p in subtitle_files(path)]
+        return out
+
+    def _items_under(self, source: str, rel: str) -> list:
+        pat = rel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+        return self.conn().execute("SELECT * FROM items WHERE source=? AND relpath LIKE ? ESCAPE '\\'",
+                                   (source, pat)).fetchall()
+
+    def _plan(self, entries: list[tuple[str, bool]], new_rel_for) -> tuple[list[tuple[Path, Path]], dict[str, str]]:
+        """File moves and the key mapping for a rename or move. new_rel_for(source, rel, is_dir) -> new rel."""
+        moves, mapping = [], {}
+        for key, is_dir in entries:
+            source, rel, path = self._writable_target(key, is_dir)
+            new_rel = new_rel_for(source, rel, is_dir)
+            if new_rel == rel:
+                continue
+            root = self.cfg.sources[source].path
+            dst = root / new_rel
+            if is_dir and (new_rel + "/").startswith(rel + "/"):
+                raise WriteError(f"Can't move the folder {rel} into itself.")
+            moves.append((path, dst))
+            if is_dir:
+                for r in self._items_under(source, rel):
+                    mapping[row_key(r)] = make_key(source, new_rel + r["relpath"][len(rel):])
+                if source != "main":
+                    ext = self.cfg.root / SIDECAR_DIR / source / rel
+                    if ext.is_dir():
+                        moves.append((ext, self.cfg.root / SIDECAR_DIR / source / new_rel))
+            else:
+                if self.item(key):
+                    mapping[key] = make_key(source, new_rel)
+                new_path = root / new_rel
+                new_stem = new_path.name.rsplit(".", 1)[0]
+                for comp, suffix in self._companions(source, rel, path):
+                    if suffix == "@sidecar":
+                        moves.append((comp, new_path.with_name(new_path.name + ".md")))
+                    elif suffix == "@extsidecar":
+                        moves.append((comp, self.cfg.root / SIDECAR_DIR / source / (new_rel + ".md")))
+                    else:
+                        moves.append((comp, new_path.with_name(new_stem + suffix)))
+        srcs = {m[0] for m in moves}
+        for src, dst in moves:
+            if dst.exists() and dst not in srcs and not (src.exists() and dst.exists() and os.path.samefile(src, dst)):
+                raise WriteError(f"{dst.name} already exists there. Nothing was changed.")
+        if len({d for _, d in moves}) != len(moves):
+            raise WriteError("Two of the selected items would end up with the same name. Nothing was changed.")
+        return moves, mapping
+
+    def _link_edits(self, mapping: dict[str, str]) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list]]:
+        """Before moving: which notes need [[link]] text changed, and which collections need items changed."""
+        if not mapping:
+            return {}, {}
+        c = self.conn()
+        entries = [Entry(r["id"], row_key(r), r["kind"], r["title"])
+                   for r in c.execute("SELECT id, source, relpath, kind, title FROM items")]
+        ids = {e.id: e.key for e in entries if e.key in mapping}
+        after = Resolver([Entry(e.id, mapping.get(e.key, e.key), e.kind, e.title) for e in entries])
+        by_id = {e.id: e.key for e in entries}
+
+        def new_target(old_target: str, old_key: str, new_key: str, from_key: str) -> str:
+            t = old_target.strip()
+            drop_md = new_key.endswith(".md") and not t.lower().endswith(".md")
+            full = new_key[:-3] if drop_md else new_key
+            if "/" not in t and ":" not in t:
+                name = full.rsplit("/", 1)[-1].split(":", 1)[-1]
+                if "." not in t and EXT_KIND.get(PurePosixPath(name).suffix.lower()):
+                    name = name.rsplit(".", 1)[0]  # it was written as a bare stem
+                if after.resolve(name, from_key) == new_key:
+                    return name
+            return full
+
+        notes: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        if ids:
+            q = f"SELECT src_id, dst_relpath, dst_id FROM links WHERE dst_id IN ({','.join('?' * len(ids))})"
+            for r in c.execute(q, list(ids)):
+                src_key = by_id.get(r["src_id"])
+                if src_key is None:
+                    continue
+                old_key = ids[r["dst_id"]]
+                new = new_target(r["dst_relpath"], old_key, mapping[old_key], mapping.get(src_key, src_key))
+                if new != r["dst_relpath"]:
+                    notes[src_key].append((r["dst_relpath"], new))
+        cols: dict[str, list] = {}
+        for col in self.query(kinds=["collection"]):
+            meta = json.loads(col["meta_json"] or "{}")
+            items, changed = raw_list(meta.get("items")), False
+            for i, e in enumerate(items):
+                k = self.resolver.resolve(str(e).strip().removeprefix("[[").removesuffix("]]"), row_key(col))
+                if k in mapping:
+                    items[i], changed = mapping[k], True
+            if changed and self.cfg.sources[col["source"]].writable:
+                cols[row_key(col)] = items
+        return notes, cols
+
+    def _apply_link_edits(self, notes, cols, mapping) -> list[str]:
+        touched = []
+        for src_key, pairs in notes.items():
+            key = mapping.get(src_key, src_key)
+            row = self.item(key) or self._row_after_move(key)
+            if row is None:
+                continue
+            try:
+                path, _ = self.note_target(row)
+            except WriteError:
+                continue
+            if not path.exists():
+                continue
+            text = path.read_text(encoding="utf-8")
+            m = FM_RE.match(text)
+            head, body = (text[:m.end()], text[m.end():]) if m else ("", text)
+            for old, new in pairs:
+                body = re.sub(r"(!?\[\[\s*)" + re.escape(old) + r"(\s*)(?=[\]|#])",
+                              lambda mm: mm.group(1) + new + mm.group(2), body)
+            if head + body != text:
+                atomic_write(path, head + body)
+                touched.append(key)
+        for col_key, items in cols.items():
+            key = mapping.get(col_key, col_key)
+            source, rel = split_key(self.cfg, key)
+            path = self.cfg.sources[source].path / rel
+            try:
+                edit_frontmatter(path, lambda meta: meta.__setitem__("items", items))
+                touched.append(key)
+            except (WriteError, OSError):
+                pass
+        return touched
+
+    def _row_after_move(self, key: str):
+        """A minimal row for a note that moved but isn't re-indexed yet."""
+        source, rel = split_key(self.cfg, key)
+        kind = "page" if rel.lower().endswith(".md") else EXT_KIND.get(PurePosixPath(rel).suffix.lower())
+        if kind is None:
+            return None
+        sc = rel + ".md" if kind != "page" and (self.cfg.sources[source].path / (rel + ".md")).exists() else None
+        return {"source": source, "relpath": rel, "kind": kind, "sidecar_relpath": make_key(source, sc) if sc else None}
+
+    def _do_moves(self, moves: list[tuple[Path, Path]]):
+        done = []
+        try:
+            for src, dst in moves:
+                move_path(src, dst)
+                done.append((src, dst))
+        except OSError as e:
+            for src, dst in reversed(done):  # put back what already moved
+                try:
+                    move_path(dst, src)
+                except OSError:
+                    pass
+            raise WriteError(f"Couldn't move {src.name}: {e.strerror or e}. Nothing was changed.")
+
+    def relocate(self, entries: list[tuple[str, bool]], new_rel_for) -> dict[str, str]:
+        """Rename or move files and folders with their companions, then fix links. Returns the key mapping."""
+        with self._write_lock:
+            moves, mapping = self._plan(entries, new_rel_for)
+            if not moves:
+                return {}
+            notes, cols = self._link_edits(mapping)
+            self._do_moves(moves)
+            self._apply_link_edits(notes, cols, mapping)
+        if any(is_dir for _, is_dir in entries):
+            self.scan()
+        else:
+            touched = [k for k in mapping] + list(mapping.values()) + list(notes) + list(cols)
+            self.refresh(sorted(set(touched) | {mapping.get(k, k) for k in list(notes) + list(cols)}))
+        return mapping
+
+    def rename(self, key: str, is_dir: bool, new_name: str) -> str:
+        new_name = check_name(new_name)
+
+        def new_rel(source, rel, d):
+            name = new_name
+            if not d:
+                old_ext = PurePosixPath(rel).suffix
+                if old_ext and PurePosixPath(name).suffix.lower() != old_ext.lower():
+                    name += old_ext  # keep the extension if it was left off or changed
+            parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            return f"{parent}/{name}" if parent else name
+        mapping = self.relocate([(key, is_dir)], new_rel)
+        source, rel = split_key(self.cfg, key)
+        return make_key(source, new_rel(source, rel, is_dir))
+
+    def move(self, entries: list[tuple[str, bool]], dest: str) -> str:
+        dest = check_folder(dest)
+
+        def new_rel(source, rel, d):
+            name = rel.rsplit("/", 1)[-1]
+            return f"{dest}/{name}" if dest else name
+        self.relocate(entries, new_rel)
+        return dest
+
+    def trash(self, entries: list[tuple[str, bool]]) -> str:
+        """Send to the system trash (with companions); fall back to .media-notes/trash/. Returns where."""
+        from send2trash import send2trash
+        paths = []
+        with self._write_lock:
+            for key, is_dir in entries:
+                source, rel, path = self._writable_target(key, is_dir)
+                paths.append((source, rel, path))
+                if not is_dir:
+                    paths += [(source, None, p) for p, _ in self._companions(source, rel, path)]
+            where = "system"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            for source, rel, path in paths:
+                if not path.exists():
+                    continue
+                try:
+                    send2trash(str(path))
+                except Exception:
+                    where = "app"
+                    rel_here = path.relative_to(self.cfg.sources[source].path).as_posix() \
+                        if path.is_relative_to(self.cfg.sources[source].path) else path.name
+                    dst = self.cfg.data_dir / "trash" / stamp / source / rel_here
+                    n = 2
+                    while dst.exists():
+                        dst = dst.with_name(f"{dst.name}.{n}")
+                        n += 1
+                    move_path(path, dst)
+        if any(d for _, d in entries):
+            self.scan()
+        else:
+            self.refresh([k for k, _ in entries])
+        return where
 
     # -- writes (tags and collections)
 
@@ -1126,6 +1420,22 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .edit li button:hover{color:var(--bad)}.edit li.solo a{padding-right:.7rem}
 .addform{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}.addform input,.addform select{font:inherit;padding:.3rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
 .addform input{width:12rem}.err{color:var(--bad);margin:0}.ok{color:var(--mut);margin:0;font-size:.85rem}
+.btn.on{background:var(--acc);color:var(--bg);border-color:var(--acc)}a.btn:hover{text-decoration:none}
+.btn.danger{color:var(--bad);border-color:var(--bad)}.btn:disabled{opacity:.45;cursor:not-allowed}
+.flash{padding:.5rem .8rem;border-radius:6px;background:var(--card);border:1px solid var(--bd);margin:.3rem 0 .8rem}
+.flash.err{border-left:4px solid var(--bad)}.flash.ok{border-left:4px solid #2e9d5b;color:var(--fg);font-size:1rem}
+.managebar{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--card);border-top:1px solid var(--bd);box-shadow:0 -6px 20px rgba(0,0,0,.12);
+  display:flex;flex-wrap:wrap;gap:.5rem .9rem;align-items:center;justify-content:center;padding:.6rem 1rem}
+.managebar .count{font-weight:600;min-width:7rem}.managebar .grp,.manage1 .grp{display:flex;gap:.3rem}
+.managebar input,.manage1 input{font:inherit;padding:.3rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg);width:13rem}
+body:has(.managebar) main{padding-bottom:8rem}
+.manage1{display:flex;flex-wrap:wrap;gap:.5rem .9rem;align-items:center}
+details.manage{margin:1.5rem 0;border:1px solid var(--bd);border-radius:8px;padding:.5rem .9rem;background:var(--card)}
+details.manage summary{cursor:pointer;font-weight:600}
+.pickbox{display:flex;align-items:center;justify-content:center;cursor:pointer;min-height:2.2rem}.pickbox input{width:1.1rem;height:1.1rem;cursor:pointer}
+.rows.picking li{display:grid;grid-template-columns:2.4rem minmax(0,1fr);align-items:center}
+.folders.picking li{display:flex;align-items:center;gap:.2rem}.folders.picking li a{flex:1}
+li:has(input.pick:checked) > a{background:color-mix(in srgb,var(--acc) 12%,var(--card))}
 .mut,small{color:var(--mut)}.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem .15rem;margin:.2rem 0 .8rem;font-size:1.05rem;line-height:1.3}
 .crumbs a,.crumbs .cur{display:inline-flex;align-items:center;min-height:2.5rem;padding:.35rem .75rem;border-radius:8px;overflow-wrap:anywhere}
 .crumbs a{color:var(--acc);font-weight:500}.crumbs a:hover{background:var(--card);text-decoration:none;box-shadow:inset 0 0 0 1px var(--bd)}
@@ -1148,6 +1458,30 @@ a.linkcard{display:block;border:1px solid var(--bd);border-left:4px solid var(--
 """
 
 JS = """
+function manageUpdate() {
+  const f = document.getElementById('manage'); if (!f) return;
+  const picked = [...document.querySelectorAll('input.pick:checked')], n = picked.length;
+  const c = f.querySelector('[data-count]'); if (c) c.textContent = n ? n + ' selected' : 'Nothing selected';
+  f.querySelectorAll('[data-needs]').forEach(b => { b.disabled = b.dataset.needs === '1' ? n !== 1 : n < 1; });
+  const name = f.querySelector('input.mname');
+  if (name && !name.dataset.touched) name.value = n === 1 ? picked[0].dataset.name : '';
+  const all = document.getElementById('pickall');
+  if (all) all.checked = n > 0 && n === document.querySelectorAll('input.pick').length;
+}
+document.addEventListener('change', e => {
+  if (e.target.id === 'pickall') document.querySelectorAll('input.pick').forEach(b => { b.checked = e.target.checked; });
+  if (e.target.matches('input.pick, #pickall')) manageUpdate();
+});
+document.addEventListener('input', e => { if (e.target.matches('input.mname')) e.target.dataset.touched = '1'; });
+document.addEventListener('submit', e => {
+  const b = e.submitter;
+  if (b && b.value === 'delete') {
+    const n = e.target.id === 'manage' ? document.querySelectorAll('input.pick:checked').length : 1;
+    if (!confirm('Move ' + n + ' item' + (n === 1 ? '' : 's') + ' to the trash? You can restore them from the trash.')) e.preventDefault();
+  }
+});
+document.addEventListener('DOMContentLoaded', manageUpdate);
+document.addEventListener('htmx:afterSettle', manageUpdate);
 function openPalette() {
   const d = document.getElementById('palette'), q = document.getElementById('pq');
   if (!d || d.open) return;
@@ -1368,6 +1702,21 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             P(err, cls="err", role="alert") if err else "",
             id="colpanel", cls="panel")
 
+    def flash_of(req):
+        qp = req.query_params
+        return (P(qp.get("err")[:300], cls="err flash", role="alert") if qp.get("err") else
+                P(qp.get("msg")[:300], cls="ok flash", role="status") if qp.get("msg") else "")
+
+    def manage_section(row, req):
+        if not cfg.sources[row["source"]].writable:
+            return ""
+        key = row_key(row)
+        return Details(Summary("Manage this file"),
+                       P("Rename, move, or send to the trash. The sidecar note and subtitles go with it, "
+                         "and links in other notes are updated.", cls="mut"),
+                       manage_tools(row["source"], [key], str(req.url.path), basename(row)),
+                       cls="manage", open=bool(req.query_params.get("err")))
+
     def backlink_section(row):
         rows = lib.backlinks(row["id"])
         return Section(H2("Backlinks"), grid(rows)) if rows else ""
@@ -1450,6 +1799,62 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             err = str(e)
         return done(req, collection_panel, key, err)
 
+    def with_params(back: str, **params) -> str:
+        """Add query params to a same-site path from a form; anything else becomes the home page."""
+        if not back.startswith("/") or back.startswith("//") or "\\" in back:
+            back = "/"
+        path_part, _, query = back.partition("?")
+        old = {k: v for k, v in (kv.split("=", 1) if "=" in kv else (kv, "") for kv in query.split("&") if kv)
+               if k not in ("msg", "err")}
+        from urllib.parse import unquote_plus
+        merged = {k: unquote_plus(v) for k, v in old.items()} | {k: v for k, v in params.items() if v}
+        return path_part + ("?" + urlencode(merged) if merged else "")
+
+    @app.route("/api/manage", methods=["POST"])
+    async def api_manage(req):
+        if bad := cross_site(req):
+            return bad
+        form = await req.form()
+        op = form.get("op", "")
+        files, dirs = [str(k) for k in form.getlist("sel")], [str(k) for k in form.getlist("dirs")]
+        entries = [(k, False) for k in files] + [(k, True) for k in dirs]
+        back, single = str(form.get("back", "/")), form.get("single") == "1"
+        n = len(entries)
+        try:
+            if not entries:
+                raise WriteError("Tick at least one file or folder first.")
+            if op == "rename":
+                if n != 1:
+                    raise WriteError("Rename works on one item at a time.")
+                new_key = await asyncio.to_thread(lib.rename, entries[0][0], entries[0][1], str(form.get("name", "")))
+                if single:
+                    row = lib.item(new_key)
+                    return RedirectResponse(with_params(href_for(new_key, row["kind"] if row else "image"),
+                                                        msg="Renamed."), status_code=303)
+                msg = f"Renamed to {new_key.rsplit('/', 1)[-1].split(':', 1)[-1]}."
+            elif op == "move":
+                dest = await asyncio.to_thread(lib.move, entries, str(form.get("dest", "")))
+                if single:
+                    source, rel = split_key(cfg, entries[0][0])
+                    new_key = make_key(source, (f"{dest}/" if dest else "") + rel.rsplit("/", 1)[-1])
+                    row = lib.item(new_key)
+                    return RedirectResponse(with_params(href_for(new_key, row["kind"] if row else "image"),
+                                                        msg=f"Moved to {dest or 'the home folder'}."), status_code=303)
+                msg = f"Moved {n} item{'s' if n != 1 else ''} to {dest or 'the home folder'}."
+            elif op == "delete":
+                where = await asyncio.to_thread(lib.trash, entries)
+                place = "the system trash" if where == "system" else "the app's trash folder (.media-notes/trash)"
+                msg = f"Moved {n} item{'s' if n != 1 else ''} to {place}."
+                if single:
+                    source, rel = split_key(cfg, entries[0][0])
+                    folder = make_key(source, rel.rsplit("/", 1)[0] if "/" in rel else "")
+                    return RedirectResponse(with_params("/browse/" + qk(folder), msg=msg), status_code=303)
+            else:
+                raise WriteError("Unknown action.")
+        except WriteError as e:
+            return RedirectResponse(with_params(back, err=str(e)), status_code=303)
+        return RedirectResponse(with_params(back, msg=msg), status_code=303)
+
     @app.route("/rescan", methods=["POST"])
     def rescan(req):
         if bad := cross_site(req):
@@ -1465,19 +1870,57 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
     def browse_root():
         return RedirectResponse("/browse/", status_code=307)
 
-    def file_row(row, show_dir: bool = False) -> object:
+    def pick(name: str, value: str, label: str):
+        return Label(Input(type="checkbox", cls="pick", name=name, value=value, form="manage", data_name=label),
+                     cls="pickbox", title=f"Select {label}")
+
+    def file_row(row, show_dir: bool = False, picking: bool = False) -> object:
         key, name = row_key(row), basename(row)
         sub = []
         if row["title"] != name.rsplit(".", 1)[0] and row["title"] != name:
             sub.append(name)
         if show_dir and row["dir"]:
             sub.append(row["dir"] + "/")
-        return Li(A(Div(thumb(row), cls="th"),
+        return Li(pick("sel", key, name) if picking else "",
+                  A(Div(thumb(row), cls="th"),
                     Span(row["title"], Small(" · ".join(sub), cls="sub") if sub else "", cls="name"),
                     Span(" ".join("#" + t for t in row["tags"]), cls="tg"),
                     Span(human_size(row["size"] or 0) if row["kind"] in MEDIA_KINDS else "", cls="num meta"),
                     Span(time.strftime("%Y-%m-%d", time.localtime(row["mtime"] or 0)), cls="num meta"),
                     href=href_for(key, row["kind"]), title=key))
+
+    def all_folders(source: str, limit: int = 3000) -> list[str]:
+        out = []
+        for dirpath, dirnames, _ in os.walk(cfg.sources[source].path):
+            d = Path(dirpath)
+            reldir = d.relative_to(cfg.sources[source].path).as_posix()
+            reldir = "" if reldir == "." else reldir
+            dirnames[:] = sorted((n for n in dirnames if not n.startswith(".") and not d.joinpath(n).is_symlink()
+                                  and not is_ignored(cfg, f"{reldir}/{n}" if reldir else n)
+                                  and not (source == "main" and not reldir and n == SIDECAR_DIR)), key=natural_key)
+            if reldir:
+                out.append(reldir)
+            if len(out) >= limit:
+                break
+        return out
+
+    def manage_tools(source: str, keys: list[str] | None, back: str, single_name: str = ""):
+        """The rename / move / delete controls. keys=None means 'the boxes ticked on this page'."""
+        hidden = [Input(type="hidden", name="sel", value=k) for k in keys] if keys else []
+        return Form(
+            *hidden, Input(type="hidden", name="back", value=back),
+            Input(type="hidden", name="single", value="1") if keys else "",
+            Span("Nothing selected" if keys is None else "", cls="count", data_count="1") if keys is None else "",
+            Div(Input(name="name", value=single_name, placeholder="New name", aria_label="New name", autocomplete="off",
+                      cls="mname"),
+                Button("Rename", type="submit", name="op", value="rename", cls="btn", data_needs="1"), cls="grp"),
+            Div(Input(name="dest", placeholder="Folder, e.g. Holidays/2024", list="allfolders", aria_label="Move to folder",
+                      autocomplete="off"),
+                Button("Move", type="submit", name="op", value="move", cls="btn", data_needs="1+"), cls="grp"),
+            Datalist(*[Option(value=f) for f in all_folders(source)], id="allfolders"),
+            Button("Move to trash", type="submit", name="op", value="delete", cls="btn danger", data_needs="1+"),
+            method="post", action="/api/manage", id="manage" if keys is None else "manage1",
+            cls="managebar" if keys is None else "manage1")
 
     def browse_rows(source: str, rel: str, recursive: bool) -> list[dict]:
         sql = ("SELECT i.*, (SELECT group_concat(tag, char(31)) FROM tags t WHERE t.item_id=i.id) AS tagstr"
@@ -1505,17 +1948,21 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         st = load_settings(cfg)
         qp = req.query_params
         q = qp.get("q", "").strip()[:200]
+        managing = qp.get("manage") == "1" and cfg.sources[source].writable
         flt = st.filter(qp.get("f", ""))
         # Explicit ?view= / ?sort= win and are remembered in cookies; then the saved filter's sort; then defaults.
         asked_view, asked_sort = qp.get("view", ""), qp.get("sort", "")
         view = asked_view if asked_view in ("grid", "list") else req.cookies.get("mn_view", st.default_view)
         view = view if view in ("grid", "list") else "list"
+        if managing:
+            view = "list"  # ticking boxes works best in rows
         sort = (asked_sort if asked_sort in SORTS else (flt.sort if flt and flt.sort else
                 req.cookies.get("mn_sort", st.default_sort)))
         sort = sort if sort in SORTS else "name-asc"
 
         def url(**change) -> str:
-            params = {"q": q, "f": flt.id if flt else "", "sort": asked_sort if asked_sort in SORTS else ""}
+            params = {"q": q, "f": flt.id if flt else "", "sort": asked_sort if asked_sort in SORTS else "",
+                      "manage": "1" if managing else ""}
             params.update(change)
             params = {k: v for k, v in params.items() if v}
             return "?" + urlencode(params) if params else "?"
@@ -1545,6 +1992,11 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         toggle = Div(*[A(v.title(), href=url(view=v), hx_get=url(view=v), cls="on" if v == view else "",
                          aria_current="true" if v == view else None, **swap) for v in ("list", "grid")],
                      cls="seg", role="group", aria_label="View")
+        if managing:
+            toggle = Div(A("Done", href=url(manage=""), cls="btn on", **swap), cls="row")
+        elif cfg.sources[source].writable:
+            toggle = Div(A("Manage", href=url(manage="1"), cls="btn", title="Rename, move or delete", **swap), toggle,
+                         cls="row")
         chips = Div(A("All", href=url(f=""), hx_get=url(f=""), cls="chip" + (" on" if not flt else ""), **swap),
                     *[A(f.name, href=url(f=f.id), hx_get=url(f=f.id), title=f.summary(),
                         cls="chip" + (" on" if flt and flt.id == f.id else ""), **swap) for f in st.filters],
@@ -1553,10 +2005,11 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         tools = Form(
             Input(type="search", name="q", id="filter", value=q, placeholder="Filter by name", aria_label="Filter by name",
                   autocomplete="off", hx_get=here, hx_trigger="input changed delay:250ms, search", hx_target="#listing",
-                  hx_select="#listing", hx_swap="outerHTML", hx_include="[name=f]", hx_push_url="true"),
+                  hx_select="#listing", hx_swap="outerHTML", hx_include="[name=f],[name=manage]", hx_push_url="true"),
             Select(*[Option(label, value=k, selected=k == sort) for k, label in SORTS.items()], name="sort",
                    aria_label="Sort", hx_get=here, hx_trigger="change", hx_include="closest form", **swap),
             Input(type="hidden", name="f", value=flt.id) if flt else "",
+            Input(type="hidden", name="manage", value="1") if managing else "",
             method="get", cls="tools", role="search")
 
         def head_link(fld: str, label: str, cls: str = ""):
@@ -1572,12 +2025,16 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         else:
             head = Li(Div(Span(), head_link("name", "Name"), head_link("tags", "Tags", "c"),
                           head_link("size", "Size", "c num"), head_link("date", "Modified", "c num"), cls="head"))
-            files = Ul(head, *[file_row(r, recursive) for r in rows], cls="rows")
+            if managing:
+                head = Li(Label(Input(type="checkbox", id="pickall", aria_label="Select all"), cls="pickbox",
+                                title="Select all"), head.children[0])
+            files = Ul(head, *[file_row(r, recursive, managing) for r in rows], cls="rows" + (" picking" if managing else ""))
         title = rel.rsplit("/", 1)[-1] if rel else ("Home folder" if source == "main" else source)
         others = [Li(A(f"Source: {s}", href="/browse/" + qk(s + ":"))) for s in cfg.sources if s != "main"]
-        folders = Ul(*[Li(A(Img(src="/icon/folder.svg", alt=""), Span(d),
+        folders = Ul(*[Li(pick("dirs", make_key(source, f"{rel}/{d}" if rel else d), d) if managing else "",
+                          A(Img(src="/icon/folder.svg", alt=""), Span(d),
                             href="/browse/" + qk(make_key(source, f"{rel}/{d}" if rel else d)), title=d))
-                       for d in dirs], cls="folders")
+                       for d in dirs], cls="folders" + (" picking" if managing else ""))
         filtered = bool(q or flt)
         listing = Div(
             Div(chips, toggle, cls="bar"),
@@ -1588,7 +2045,10 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                     P(f"Showing the first {MAX_ROWS}.", cls="mut") if total > MAX_ROWS else "", files) if rows else "",
             P("Nothing matches." if filtered else "This folder is empty.", cls="mut") if not (dirs or rows) else "",
             id="listing")
-        page = layout(title, H1(title),
+        flash = (P(qp.get("err")[:300], cls="err flash", role="alert") if qp.get("err") else
+                 P(qp.get("msg")[:300], cls="ok flash", role="status") if qp.get("msg") else "")
+        bar = manage_tools(source, None, f"/browse/{qk(path)}?manage=1") if managing else ""
+        page = layout(title, H1(title), flash, bar,
                       Ul(*others) if (others and not rel and source == "main") else "", tools, listing)
         year = 365 * 24 * 3600
         if asked_view in ("grid", "list"):
@@ -1743,7 +2203,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             tracks = []
             sp = safe_path(cfg, path)
             stem = sp[2].name.rsplit(".", 1)[0]
-            for f in sorted(sp[2].parent.glob(glob_escape(stem) + "*.vtt")):
+            for f in subtitle_files(sp[2]):
                 lang = f.name[len(stem):-4].strip(".") or "en"
                 rel = f"{row['dir']}/{f.name}" if row["dir"] else f.name
                 tracks.append(f'<track kind="subtitles" src="/raw/{qk(make_key(row["source"], rel))}"'
@@ -1766,7 +2226,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         if meta.get("rating"):
             facts.insert(1, "★" * min(int(meta["rating"]), 5) if str(meta["rating"]).isdigit() else str(meta["rating"]))
         return layout(row["title"],
-                      crumbs(row["source"], row["relpath"], last_is_file=True),
+                      crumbs(row["source"], row["relpath"], last_is_file=True), flash_of(req),
                       Div(A("← prev", href=href_for(row_key(prev), prev["kind"]) + suffix, rel="prev") if prev else Span(),
                           A("next →", href=href_for(row_key(nxt), nxt["kind"]) + suffix, rel="next") if nxt else Span(),
                           cls="pager"),
@@ -1776,18 +2236,18 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                           A("Open in VLC", href="vlc://" + absurl) if row["kind"] != "image" else "", cls="row"),
                       tag_panel(row), collection_panel(row),
                       Div(render_md(row["body"], key), cls="note") if (row["body"] or "").strip() else "",
-                      backlink_section(row))
+                      backlink_section(row), manage_section(row, req))
 
     @get("/page/{path:path}")
-    def page(path: str):
+    def page(path: str, req):
         row = lib.item(path)
         if not row or row["kind"] not in ("page", "collection") or not safe_path(cfg, path):
             return not_found()
-        return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True),
+        return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True), flash_of(req),
                       H1(row["title"]) if not re.match(r"\s*#\s", row["body"] or "") else "",
                       tag_panel(row), collection_panel(row),
                       Div(render_md(row["body"] or "", path), cls="note"),
-                      backlink_section(row))
+                      backlink_section(row), manage_section(row, req))
 
     @get("/tags")
     def tags():
@@ -1813,7 +2273,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         return layout("Collections", H1("Collections"), grid(lib.query(kinds=["collection"], order="i.title")))
 
     @get("/collection/{path:path}")
-    def collection(path: str):
+    def collection(path: str, req):
         row = lib.item(path)
         if not row or row["kind"] != "collection" or not safe_path(cfg, path):
             return not_found()
@@ -1823,12 +2283,12 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                  Li(Span(Div(Img(src="/icon/page.svg", alt="", cls="icon"), cls="th"),
                          Div(f"Missing: {label}", cls="cap"), cls="card broken", title="Unresolved item"))
                  for r, label in members]
-        return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True), H1(row["title"]),
-                      tag_panel(row),
+        return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True), flash_of(req),
+                      H1(row["title"]), tag_panel(row),
                       Div(render_md(row["body"], path), cls="note") if (row["body"] or "").strip() else "",
                       H2(f"{sum(r is not None for r, _ in members)} items"),
                       Ul(*cards, cls="grid") if cards else P("Empty collection.", cls="mut"),
-                      backlink_section(row))
+                      backlink_section(row), manage_section(row, req))
 
     @get("/search")
     def search(req, q: str = "", kind: str = "", tag: str = ""):

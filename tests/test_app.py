@@ -598,3 +598,158 @@ def test_writes_refuse_other_websites(client, lib_root):
 def test_write_to_missing_item_is_refused(client):
     r = client.post("/api/tags/add", data={"key": "../../etc/passwd", "tag": "x"}, follow_redirects=False)
     assert r.status_code == 303
+
+
+# ---------------------------------------------------------------- manage: rename, move, trash
+
+@pytest.fixture
+def fake_trash(monkeypatch):
+    import send2trash
+    sent = []
+
+    def fake(path):
+        sent.append(Path(path).name)
+        p = Path(path)
+        shutil.rmtree(p) if p.is_dir() else p.unlink()
+    monkeypatch.setattr(send2trash, "send2trash", fake)
+    return sent
+
+
+def manage(client, op, sel=(), dirs=(), **form):
+    data = {"op": op, "sel": list(sel), "dirs": list(dirs), "back": "/browse/?manage=1", **form}
+    return client.post("/api/manage", data=data, follow_redirects=False)
+
+
+def test_rename_media_moves_companions_and_fixes_links(client, lib_root):
+    r = manage(client, "rename", ["clips/bondi-beach.mp4"], name="Bondi swim")  # extension kept automatically
+    assert r.status_code == 303 and "msg=" in r.headers["location"]
+    clips = lib_root / "clips"
+    assert (clips / "Bondi swim.mp4").exists() and not (clips / "bondi-beach.mp4").exists()
+    assert (clips / "Bondi swim.mp4.md").exists() and (clips / "Bondi swim.en.vtt").exists()
+    assert "![[Bondi swim.mp4]]" in (lib_root / "notes" / "trip-plan.md").read_text()
+    lib = client.app.state.lib
+    row = lib.item("clips/Bondi swim.mp4")
+    assert row["title"] == "Bondi beach day" and "family" in lib.tags_of(row["id"])
+    assert lib.item("clips/bondi-beach.mp4") is None
+    html = client.get("/page/notes/trip-plan.md").text
+    assert "/raw/clips/Bondi%20swim.mp4" in html and "[[bondi-beach" not in html
+    best = [app_mod.row_key(r) for r, _ in lib.collection_members(lib.item("collections/best-of-2026.md")) if r]
+    assert "clips/Bondi swim.mp4" in best
+
+
+def test_rename_refusals(client, lib_root):
+    for name in ["", "a/b", ".hidden", ".."]:
+        r = manage(client, "rename", ["photos/uluru.webp"], name=name)
+        assert "err=" in r.headers["location"]
+    r = manage(client, "rename", ["photos/uluru.webp"], name="sunset.jpg")  # different extension: kept as .webp
+    assert (lib_root / "photos" / "sunset.jpg.webp").exists()
+    r = manage(client, "rename", ["photos/sunset.jpg.webp"], name="blue-mountains.png")
+    assert (lib_root / "photos" / "blue-mountains.png.webp").exists()
+    (lib_root / "photos" / "taken.webp").write_bytes(b"x")
+    r = manage(client, "rename", ["photos/blue-mountains.png.webp"], name="taken")
+    assert "already+exists" in r.headers["location"] and (lib_root / "photos" / "blue-mountains.png.webp").exists()
+    r = manage(client, "rename", ["photos/sunset.jpg", "photos/taken.webp"], name="x")
+    assert "one+item" in r.headers["location"]
+
+
+def test_move_files_to_new_folder_updates_paths(client, lib_root):
+    r = manage(client, "move", ["photos/sunset.jpg", "photos/blue-mountains.png"], dest="Trips/Sydney")
+    assert "Moved+2+items" in r.headers["location"]
+    new = lib_root / "Trips" / "Sydney"
+    assert (new / "sunset.jpg").exists() and (new / "sunset.jpg.md").exists() and (new / "blue-mountains.png").exists()
+    plan = (lib_root / "notes" / "trip-plan.md").read_text()
+    assert "![[Trips/Sydney/sunset.jpg]]" in plan       # written with a path: gets the new path
+    assert "![[blue-mountains.png]]" in plan              # bare name still unique: left alone
+    col = (lib_root / "collections" / "best-of-2026.md").read_text()
+    assert "- Trips/Sydney/sunset.jpg" in col and "- Trips/Sydney/blue-mountains.png" in col
+    assert "Hand-picked photos first" in col
+
+
+def test_move_folder_and_refuse_into_itself(client, lib_root):
+    r = manage(client, "move", dirs=["photos"], dest="photos/inner")
+    assert "into+itself" in r.headers["location"] and (lib_root / "photos" / "sunset.jpg").exists()
+    manage(client, "move", dirs=["photos"], dest="archive")
+    assert (lib_root / "archive" / "photos" / "uluru.webp").exists() and not (lib_root / "photos").exists()
+    assert "![[archive/photos/sunset.jpg]]" in (lib_root / "notes" / "trip-plan.md").read_text()
+    lib = client.app.state.lib
+    assert lib.item("archive/photos/sunset.jpg")["title"] == "Sunset over the harbour"
+    assert lib.item("photos/sunset.jpg") is None
+
+
+def test_rename_page_updates_wikilinks(client, lib_root):
+    manage(client, "rename", ["notes/packing-list.md"], name="What to pack")
+    assert (lib_root / "notes" / "What to pack.md").exists()
+    assert "[[What to pack]]" in (lib_root / "notes" / "trip-plan.md").read_text()
+    assert "[[packing-list]]" not in (lib_root / "notes" / "trip-plan.md").read_text()
+    # the moved page's own outgoing links still work
+    assert "/page/notes/trip-plan.md" in client.get("/page/notes/What%20to%20pack.md").text
+
+
+def test_trash_goes_to_system_trash_with_companions(client, lib_root, fake_trash):
+    r = manage(client, "delete", ["clips/bondi-beach.mp4"])
+    assert "system+trash" in r.headers["location"]
+    assert sorted(fake_trash) == ["bondi-beach.en.vtt", "bondi-beach.mp4", "bondi-beach.mp4.md"]
+    assert client.app.state.lib.item("clips/bondi-beach.mp4") is None
+    assert 'class="broken"' in client.get("/page/notes/trip-plan.md").text  # link now shows as broken
+    manage(client, "delete", dirs=["audio"])
+    assert "audio" in fake_trash and not (lib_root / "audio").exists()
+    assert client.app.state.lib.item("audio/kookaburra-tone.mp3") is None
+
+
+def test_trash_falls_back_to_app_folder(client, lib_root, monkeypatch):
+    import send2trash
+
+    def broken(path):
+        raise OSError("no trash here")
+    monkeypatch.setattr(send2trash, "send2trash", broken)
+    r = manage(client, "delete", ["photos/uluru.webp"])
+    assert "app%27s+trash" in r.headers["location"] or "app's+trash" in r.headers["location"]
+    kept = list((lib_root / ".media-notes" / "trash").rglob("uluru.webp"))
+    assert len(kept) == 1 and not (lib_root / "photos" / "uluru.webp").exists()
+
+
+def test_manage_refusals(client, lib_root, tmp_path):
+    assert "err=" in manage(client, "delete")                      .headers["location"]  # nothing ticked
+    assert "err=" in manage(client, "delete", dirs=[""])           .headers["location"]  # top folder
+    assert "err=" in manage(client, "delete", ["../../etc/passwd"]).headers["location"]
+    assert "err=" in manage(client, "move", ["photos/uluru.webp"], dest="../out").headers["location"]
+    assert "err=" in manage(client, "move", ["photos/uluru.webp"], dest=".media-notes").headers["location"]
+    assert (lib_root / "photos" / "uluru.webp").exists()
+    r = client.post("/api/manage", data={"op": "delete", "sel": ["photos/uluru.webp"]},
+                    headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403 and (lib_root / "photos" / "uluru.webp").exists()
+    r = client.post("/api/manage", data={"op": "delete", "sel": ["photos/uluru.webp"], "back": "https://evil.example/"},
+                    follow_redirects=False)
+    assert r.headers["location"].startswith("/")                    # never redirects off-site
+
+
+def test_read_only_source_cannot_be_managed(lib_root, tmp_path):
+    movies = tmp_path / "movies"
+    movies.mkdir()
+    shutil.copy(lib_root / "clips" / "fractal.webm", movies / "film.webm")
+    (lib_root / ".media-notes").mkdir(exist_ok=True)
+    (lib_root / ".media-notes" / "config.yaml").write_text(f"sources:\n  - name: movies\n    path: {movies}\n")
+    c = TestClient(app_mod.create_app(lib_root))
+    r = c.post("/api/manage", data={"op": "delete", "sel": ["movies:film.webm"], "back": "/"}, follow_redirects=False)
+    assert "read-only" in r.headers["location"] and (movies / "film.webm").exists()
+    assert "Manage" not in c.get("/browse/movies:").text.split("</header>")[1]
+
+
+def test_manage_mode_ui(client):
+    html = client.get("/browse/photos").text
+    assert 'class="pick"' not in html and ">Manage<" in html
+    html = client.get("/browse/photos", params={"manage": "1", "view": "grid"}).text
+    assert 'class="rows picking"' in html and 'id="manage"' in html and 'value="photos/sunset.jpg"' in html
+    assert 'id="pickall"' in html and ">Done<" in html
+    html = client.get("/browse/", params={"manage": "1"}).text
+    assert 'name="dirs"' in html and 'value="photos"' in html
+    item = client.get("/item/photos/uluru.webp").text
+    assert "Manage this file" in item and 'value="uluru.webp"' in item
+
+
+def test_single_item_rename_redirects_to_new_page(client):
+    r = client.post("/api/manage", data={"op": "rename", "sel": "photos/uluru.webp", "single": "1",
+                                         "name": "Uluru at dusk", "back": "/item/photos/uluru.webp"},
+                    follow_redirects=False)
+    assert r.headers["location"].startswith("/item/photos/Uluru%20at%20dusk.webp")
+    assert "Renamed." in client.get(r.headers["location"]).text

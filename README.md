@@ -87,7 +87,7 @@ uv run app.py sample-root --port 8080 --reload      # restart when app.py change
 
 The app makes no network calls at runtime: HTMX is bundled in `static/`, there are no web fonts or CDN links, and a test checks that pages contain no external URLs. Only `uv` needs the internet, and only once, to download Python and the packages.
 
-1. While online, do the one-off setup from the repo folder. The second command downloads the exact package versions pinned in `app.py.lock` and caches them. `--help` just exits once that's done.
+1. While online, do the one-off setup from the repo folder. Do it again after a `git pull` that adds a package (the Manage feature added `send2trash`). The second command downloads the exact package versions pinned in `app.py.lock` and caches them. `--help` just exits once that's done.
 
    ```bash
    uv python install 3.12
@@ -168,6 +168,32 @@ Where the changes go:
 Every write goes to a temporary file first and is then renamed into place, so a crash can't leave a half-written note. The note text after the frontmatter is kept exactly as it was. The frontmatter itself is rewritten tidily, so its keys stay in order, but any YAML comments inside it are lost, and short lists like `[a, b]` become one item per line. A note with frontmatter that isn't valid YAML is never changed; you'll see an error instead.
 
 Changes can only be made from the app's own pages. A web page on another site can't post changes to your notes.
+
+## Rename, move and delete
+
+On a folder page, click **Manage** (next to List and Grid). Each folder and file gets a tick box, and an action bar appears at the bottom of the screen:
+
+- **Rename:** tick one item, type the new name, then click Rename. Leave off the extension and it's kept for you, so `my video` becomes `my video.mp4`.
+- **Move:** tick one or more items, type or pick a folder (`Holidays/2024`; it's created if it doesn't exist; leave it empty for the home folder), then click Move.
+- **Move to trash:** tick one or more items, click it, and confirm.
+- The box in the heading row ticks everything shown. The filter and sort still work, so you can filter to `IMG_` and tick all.
+- Click **Done** to leave Manage mode.
+
+Each file's page also has a **Manage this file** section at the bottom for doing the same to just that file, handy right after watching it.
+
+What comes along:
+
+- A media file's sidecar note (`clip.mp4.md`) and subtitles (`clip.vtt`, `clip.en.vtt`) are renamed, moved or deleted with it.
+- `[[links]]` and `![[embeds]]` in other notes, and collection `items:` lists, are updated to the new name or place. A link written as a bare name stays a bare name when that's still unique; otherwise it gets the full path.
+- Nothing is ever overwritten: if the new name or destination already exists, nothing changes and you'll see why.
+
+**Delete never deletes outright.** Files go to the system trash, where you can restore them:
+
+- On a desktop, use the file manager's Trash.
+- On a Pi without a desktop, files on the main drive go to `~/.local/share/Trash/files/`, and files on a USB drive go to a hidden `.Trash-1000/files/` folder at the top of that drive. Move a file back from there to restore it, then press **Rescan**.
+- If the system trash can't be used, files go to `.media-notes/trash/<date-time>/` in your media folder instead, and the message says so.
+
+Manage mode isn't offered for read-only extra sources, and the top folder and the `_sidecars` folder can't be changed.
 
 ## Sort and filter folders
 
