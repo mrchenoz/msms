@@ -1,0 +1,1141 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#   "python-fasthtml>=0.15,<0.16",
+#   "starlette>=0.39",
+#   "uvicorn>=0.30",
+#   "python-frontmatter>=1.1",
+#   "markdown-it-py>=3",
+#   "pillow>=10",
+#   "pyyaml>=6",
+# ]
+# ///
+"""media-notes: browse, play and annotate a folder of media and Markdown notes.
+
+Run with `uv run app.py [ROOT] [--host H] [--port P] [--reload]`. See SPEC.md.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fnmatch
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, urlencode
+
+import frontmatter
+import yaml
+from fasthtml.common import (A, Button, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
+                             Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
+                             Span, Style, Title, Ul, FastHTML)
+from markdown_it import MarkdownIt
+from starlette.responses import FileResponse, RedirectResponse, Response
+
+APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = ".media-notes"
+SIDECAR_DIR = "_sidecars"
+KINDS = {
+    "video": {".mp4", ".m4v", ".webm", ".mkv", ".mov"},
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"},
+    "audio": {".mp3", ".m4a", ".flac", ".ogg", ".wav"},
+}
+EXT_KIND = {ext: kind for kind, exts in KINDS.items() for ext in exts}
+MEDIA_KINDS = ("video", "image", "audio")
+ALL_KINDS = MEDIA_KINDS + ("page", "collection")
+THUMB_SIZE = (360, 360)
+for ext, mime in {".vtt": "text/vtt", ".mkv": "video/x-matroska", ".m4v": "video/mp4",
+                  ".webp": "image/webp", ".avif": "image/avif", ".flac": "audio/flac",
+                  ".m4a": "audio/mp4", ".md": "text/markdown"}.items():
+    mimetypes.add_type(mime, ext)
+
+
+# ---------------------------------------------------------------- config
+
+@dataclass
+class Source:
+    name: str
+    path: Path
+    writable: bool = False
+
+
+@dataclass
+class Config:
+    root: Path
+    title: str = "media-notes"
+    sources: dict[str, Source] = field(default_factory=dict)
+    ignore: list[str] = field(default_factory=list)
+    follow_symlinks: bool = False
+
+    @property
+    def data_dir(self) -> Path:
+        return self.root / DATA_DIR
+
+
+def load_config(root: str | Path) -> Config:
+    root = Path(root).expanduser().resolve()
+    raw: dict = {}
+    cfg_file = root / DATA_DIR / "config.yaml"
+    if cfg_file.is_file():
+        raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {}
+    cfg = Config(root=root, title=str(raw.get("title") or root.name or "media-notes"),
+                 ignore=[str(p) for p in raw.get("ignore") or []],
+                 follow_symlinks=bool(raw.get("follow_symlinks", False)))
+    for s in raw.get("sources") or []:
+        name = str(s.get("name", "")).strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            continue
+        path = Path(str(s.get("path", "."))).expanduser()
+        path = (root / path if not path.is_absolute() else path).resolve()
+        cfg.sources[name] = Source(name, path, bool(s.get("writable", name == "main")))
+    # The media root is always the `main` source; config may not move it.
+    cfg.sources["main"] = Source("main", root, True)
+    cfg.sources = {"main": cfg.sources.pop("main"), **cfg.sources}
+    return cfg
+
+
+# ---------------------------------------------------------------- keys and path safety
+
+def make_key(source: str, rel: str) -> str:
+    return rel if source == "main" else f"{source}:{rel}"
+
+
+def split_key(cfg: Config, key: str) -> tuple[str, str]:
+    prefix, sep, rest = key.partition(":")
+    if sep and prefix != "main" and prefix in cfg.sources:
+        return prefix, rest
+    return "main", key
+
+
+def is_ignored(cfg: Config, rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel, p) for p in cfg.ignore)
+
+
+def safe_path(cfg: Config, key: str, want: str = "file") -> tuple[str, str, Path] | None:
+    """Map a URL key to (source, relpath, abspath), or None if it is unsafe or missing.
+
+    Rejects `..`, `.`, empty segments, absolute paths, backslashes, NUL, hidden
+    segments, ignored paths, symlinks (unless follow_symlinks) and anything whose
+    real path lands outside the source root.
+    """
+    if not isinstance(key, str) or "\x00" in key or "\\" in key:
+        return None
+    source, rel = split_key(cfg, key)
+    if rel.startswith("/"):
+        return None
+    parts = rel.split("/") if rel else []
+    if any(p in ("", ".", "..") or p.startswith(".") for p in parts):
+        return None
+    if rel and is_ignored(cfg, rel):
+        return None
+    root = cfg.sources[source].path
+    path = root.joinpath(*parts)
+    if not cfg.follow_symlinks:
+        cur = root
+        for p in parts:
+            cur = cur / p
+            if cur.is_symlink():
+                return None
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not real.is_relative_to(root.resolve()):
+        return None
+    if (want == "file" and not real.is_file()) or (want == "dir" and not real.is_dir()):
+        return None
+    return source, rel, path
+
+
+# ---------------------------------------------------------------- markdown
+
+WIKI_RE = re.compile(r"^(?P<target>[^|#\]]*)(?:#(?P<anchor>[^|\]]*))?(?:\|(?P<alias>[^\]]*))?$")
+TAG_RE = re.compile(r"#([\w][\w/-]*)")
+
+
+def wikilink_rule(state, silent):
+    src, pos = state.src, state.pos
+    embed = src.startswith("![[", pos)
+    if not embed and not src.startswith("[[", pos):
+        return False
+    start = pos + (3 if embed else 2)
+    end = src.find("]]", start)
+    if end < 0:
+        return False
+    inner = src[start:end]
+    if not inner.strip() or "\n" in inner or "[[" in inner:
+        return False
+    if not silent:
+        tok = state.push("wikilink", "", 0)
+        tok.meta = {"embed": embed, "inner": inner}
+    state.pos = end + 2
+    return True
+
+
+def hashtag_rule(state, silent):
+    src, pos = state.src, state.pos
+    if src[pos] != "#" or (pos > 0 and not (src[pos - 1].isspace() or src[pos - 1] in "([,")):
+        return False
+    m = TAG_RE.match(src, pos)
+    if not m:
+        return False
+    tag = m.group(1).rstrip("/-")
+    if not tag or tag.replace("/", "").isdigit():
+        return False
+    if not silent:
+        tok = state.push("hashtag", "", 0)
+        tok.meta = {"tag": tag}
+    state.pos = pos + 1 + len(tag)
+    return True
+
+
+def make_md() -> MarkdownIt:
+    md = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
+    md.inline.ruler.before("link", "wikilink", wikilink_rule)
+    md.inline.ruler.before("link", "hashtag", hashtag_rule)
+    md.add_render_rule("wikilink", lambda self, toks, i, opts, env: env["render_wikilink"](toks[i].meta))
+    md.add_render_rule("hashtag", lambda self, toks, i, opts, env: (
+        f'<a class="tag" href="{tag_url(toks[i].meta["tag"])}">#{html.escape(toks[i].meta["tag"])}</a>'))
+    return md
+
+
+MD = make_md()
+
+
+def extract_refs(body: str) -> tuple[list[tuple[str, bool]], list[str]]:
+    """Return ([(target, is_embed)], [inline tags]) found outside code."""
+    links, tags = [], []
+
+    def walk(tokens):
+        for t in tokens:
+            if t.type == "wikilink":
+                m = WIKI_RE.match(t.meta["inner"])
+                target = m.group("target") if m else t.meta["inner"]
+                if target and target.strip():
+                    links.append((target.strip(), t.meta["embed"]))
+            elif t.type == "hashtag":
+                tags.append(t.meta["tag"])
+            if t.children:
+                walk(t.children)
+
+    walk(MD.parse(body))
+    return links, tags
+
+
+def norm_tags(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = re.split(r"[,\s]+", value)
+    out = []
+    for v in value if isinstance(value, (list, tuple)) else [value]:
+        t = str(v).strip().lstrip("#").strip("/").lower()
+        if t:
+            out.append(t)
+    return out
+
+
+def tag_url(tag: str) -> str:
+    return "/tag/" + quote(tag.lower(), safe="/")
+
+
+# ---------------------------------------------------------------- link resolution
+
+@dataclass
+class Entry:
+    id: int
+    key: str
+    kind: str
+    title: str
+
+
+class Resolver:
+    """Resolves wikilink targets: exact path, path relative to the linking note,
+    unique path suffix, then unique filename with or without extension."""
+
+    def __init__(self, entries: list[Entry]):
+        self.by_key = {e.key: e for e in entries}
+        self.by_lower = defaultdict(list)
+        self.by_name = defaultdict(list)
+        self.by_stem = defaultdict(list)
+        for e in entries:
+            self.by_lower[e.key.lower()].append(e.key)
+            name = e.key.rsplit("/", 1)[-1].split(":", 1)[-1].lower()
+            self.by_name[name].append(e.key)
+            stem = name.rsplit(".", 1)[0] if "." in name else name
+            if stem != name:
+                self.by_stem[stem].append(e.key)
+
+    def resolve(self, target: str, from_key: str | None = None) -> str | None:
+        t = target.strip().strip("/")
+        if not t:
+            return None
+        cands = [t, t + ".md"]
+        if from_key and "/" in from_key and ":" not in t:
+            base = from_key.rsplit("/", 1)[0]
+            cands += [f"{base}/{t}", f"{base}/{t}.md"]
+        for c in cands:
+            if c in self.by_key:
+                return c
+        for c in cands:
+            hits = self.by_lower.get(c.lower(), [])
+            if len(hits) == 1:
+                return hits[0]
+        if "/" in t:
+            suffix = "/" + t.lower()
+            hits = [k for k in self.by_key if k.lower().endswith(suffix) or k.lower().endswith(suffix + ".md")]
+            return hits[0] if len(hits) == 1 else None
+        name = t.lower()
+        for table, n in ((self.by_name, name), (self.by_name, name + ".md"), (self.by_stem, name)):
+            hits = table.get(n, [])
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                return None  # ambiguous: render as broken rather than guess
+        return None
+
+    def get(self, key: str | None) -> Entry | None:
+        return self.by_key.get(key) if key else None
+
+
+# ---------------------------------------------------------------- index
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items(
+  id INTEGER PRIMARY KEY, source TEXT NOT NULL, relpath TEXT NOT NULL, dir TEXT NOT NULL,
+  kind TEXT NOT NULL, title TEXT, size INTEGER, mtime REAL, sig TEXT,
+  sidecar_relpath TEXT, body TEXT, meta_json TEXT, UNIQUE(source, relpath));
+CREATE INDEX IF NOT EXISTS items_dir ON items(source, dir);
+CREATE INDEX IF NOT EXISTS items_mtime ON items(mtime);
+CREATE TABLE IF NOT EXISTS tags(item_id INTEGER NOT NULL, tag TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
+CREATE INDEX IF NOT EXISTS tags_item ON tags(item_id);
+CREATE TABLE IF NOT EXISTS links(src_id INTEGER NOT NULL, dst_relpath TEXT NOT NULL,
+  dst_id INTEGER, is_embed INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS links_src ON links(src_id);
+CREATE INDEX IF NOT EXISTS links_dst ON links(dst_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(title, body, relpath);
+"""
+
+
+def read_note(path: Path) -> tuple[dict, str]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        post = frontmatter.loads(text)
+        meta = post.metadata if isinstance(post.metadata, dict) else {}
+        return meta, post.content
+    except Exception:  # malformed YAML: keep the whole file as body
+        return {}, text
+
+
+def first_heading(body: str) -> str | None:
+    m = re.search(r"^#\s+(.+?)\s*#*\s*$", body, re.M)
+    return m.group(1).strip() if m else None
+
+
+class Library:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        cfg.data_dir.mkdir(exist_ok=True)
+        self.thumb_dir = cfg.data_dir / "thumbs"
+        self.thumb_dir.mkdir(exist_ok=True)
+        self.db_path = cfg.data_dir / "index.db"
+        self.ffmpeg = shutil.which("ffmpeg")
+        self._local = threading.local()
+        self._scan_lock = threading.Lock()
+        self.resolver = Resolver([])
+        self.last_scan: dict = {}
+        with self.conn() as c:
+            c.executescript(SCHEMA)
+
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(self.db_path, timeout=30)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            self._local.conn = c
+        return c
+
+    # -- walking
+
+    def walk(self, src: Source):
+        cfg, root = self.cfg, src.path
+        root_real = root.resolve()
+        seen: set[str] = set()
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=cfg.follow_symlinks):
+            d = Path(dirpath)
+            real = os.path.realpath(d)
+            if real in seen or not Path(real).is_relative_to(root_real):
+                dirnames[:] = []
+                continue
+            seen.add(real)
+            reldir = d.relative_to(root).as_posix()
+            reldir = "" if reldir == "." else reldir
+
+            def keep(name: str) -> bool:
+                rel = f"{reldir}/{name}" if reldir else name
+                return not name.startswith(".") and not is_ignored(cfg, rel) and \
+                    (cfg.follow_symlinks or not (d / name).is_symlink())
+
+            dirnames[:] = sorted(n for n in dirnames if keep(n))
+            for name in filenames:
+                if not keep(name):
+                    continue
+                p = d / name
+                try:
+                    if cfg.follow_symlinks and p.is_symlink() and not p.resolve().is_relative_to(root_real):
+                        continue
+                    st = p.stat()
+                except OSError:
+                    continue
+                yield (f"{reldir}/{name}" if reldir else name), p, st
+
+    # -- scanning
+
+    def scan(self) -> dict:
+        if not self._scan_lock.acquire(blocking=False):
+            return {"busy": True}
+        try:
+            return self._scan()
+        finally:
+            self._scan_lock.release()
+
+    def _scan(self) -> dict:
+        t0 = time.monotonic()
+        files: dict[tuple[str, str], tuple[Path, os.stat_result]] = {}
+        for src in self.cfg.sources.values():
+            for rel, path, st in self.walk(src):
+                files[(src.name, rel)] = (path, st)
+
+        def sidecar_for(source: str, rel: str):
+            cands = [(source, rel + ".md")]
+            if source != "main":
+                cands.append(("main", f"{SIDECAR_DIR}/{source}/{rel}.md"))
+            return next((c for c in cands if c in files), None)
+
+        wanted: dict[tuple[str, str], dict] = {}
+        consumed: set[tuple[str, str]] = set()
+        for (source, rel), (path, st) in files.items():
+            kind = EXT_KIND.get(PurePosixPath(rel).suffix.lower())
+            if kind:
+                sc = sidecar_for(source, rel)
+                sig = f"{st.st_size}:{st.st_mtime_ns}"
+                if sc:
+                    consumed.add(sc)
+                    sst = files[sc][1]
+                    sig += f"|{sst.st_size}:{sst.st_mtime_ns}"
+                wanted[(source, rel)] = dict(kind=kind, path=path, st=st, sidecar=sc, sig=sig)
+        for (source, rel), (path, st) in files.items():
+            if not rel.lower().endswith(".md") or (source, rel) in consumed:
+                continue
+            if source == "main" and rel.startswith(SIDECAR_DIR + "/"):
+                continue
+            wanted[(source, rel)] = dict(kind="page", path=path, st=st, sidecar=None,
+                                         sig=f"{st.st_size}:{st.st_mtime_ns}")
+
+        c = self.conn()
+        existing = {(r["source"], r["relpath"]): (r["id"], r["sig"])
+                    for r in c.execute("SELECT id, source, relpath, sig FROM items")}
+        added = updated = removed = 0
+        with c:
+            for k, (item_id, _) in existing.items():
+                if k not in wanted:
+                    self._delete(c, item_id)
+                    removed += 1
+            for k, info in wanted.items():
+                old = existing.get(k)
+                if old and old[1] == info["sig"]:
+                    continue
+                self._upsert(c, k[0], k[1], info, old[0] if old else None)
+                added += old is None
+                updated += old is not None
+        self._resolve_links()
+        self.last_scan = dict(added=added, updated=updated, removed=removed,
+                              total=len(wanted), seconds=round(time.monotonic() - t0, 2))
+        return self.last_scan
+
+    def _delete(self, c, item_id: int):
+        for sql in ("DELETE FROM items WHERE id=?", "DELETE FROM tags WHERE item_id=?",
+                    "DELETE FROM links WHERE src_id=?", "DELETE FROM items_fts WHERE rowid=?"):
+            c.execute(sql, (item_id,))
+
+    def _upsert(self, c, source: str, rel: str, info: dict, item_id: int | None):
+        meta, body = {}, ""
+        note_path = None
+        if info["kind"] == "page":
+            note_path = info["path"]
+        elif info["sidecar"]:
+            note_path = self.cfg.sources[info["sidecar"][0]].path / info["sidecar"][1]
+        if note_path:
+            try:
+                meta, body = read_note(note_path)
+            except OSError:
+                pass
+        kind = info["kind"]
+        if kind == "page" and str(meta.get("type", "")).lower() == "collection":
+            kind = "collection"
+        name = rel.rsplit("/", 1)[-1]
+        stem = name[:-3] if kind in ("page", "collection") else name.rsplit(".", 1)[0]
+        title = str(meta.get("title") or (first_heading(body) if kind in ("page", "collection") else None) or stem)
+        links, inline_tags = extract_refs(body)
+        tags = sorted(set(norm_tags(meta.get("tags")) + norm_tags(inline_tags)))
+        sidecar = make_key(*info["sidecar"]) if info["sidecar"] else None
+        st = info["st"]
+        row = (source, rel, rel.rsplit("/", 1)[0] if "/" in rel else "", kind, title, st.st_size,
+               st.st_mtime, info["sig"], sidecar, body, json.dumps(meta, default=str))
+        if item_id is None:
+            item_id = c.execute("INSERT INTO items(source, relpath, dir, kind, title, size, mtime, sig,"
+                                " sidecar_relpath, body, meta_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)", row).lastrowid
+        else:
+            c.execute("UPDATE items SET source=?, relpath=?, dir=?, kind=?, title=?, size=?, mtime=?, sig=?,"
+                      " sidecar_relpath=?, body=?, meta_json=? WHERE id=?", row + (item_id,))
+            for sql in ("DELETE FROM tags WHERE item_id=?", "DELETE FROM links WHERE src_id=?",
+                        "DELETE FROM items_fts WHERE rowid=?"):
+                c.execute(sql, (item_id,))
+        c.executemany("INSERT INTO tags(item_id, tag) VALUES (?,?)", [(item_id, t) for t in tags])
+        c.executemany("INSERT INTO links(src_id, dst_relpath, is_embed) VALUES (?,?,?)",
+                      [(item_id, tgt, int(emb)) for tgt, emb in links])
+        c.execute("INSERT INTO items_fts(rowid, title, body, relpath) VALUES (?,?,?,?)",
+                  (item_id, title, body, make_key(source, rel)))
+
+    def _resolve_links(self):
+        c = self.conn()
+        entries = [Entry(r["id"], make_key(r["source"], r["relpath"]), r["kind"], r["title"])
+                   for r in c.execute("SELECT id, source, relpath, kind, title FROM items")]
+        res = Resolver(entries)
+        by_id = {e.id: e.key for e in entries}
+        rows = c.execute("SELECT rowid, src_id, dst_relpath, dst_id FROM links").fetchall()
+        updates = []
+        for r in rows:
+            dst = res.get(res.resolve(r["dst_relpath"], by_id.get(r["src_id"])))
+            new = dst.id if dst else None
+            if new != r["dst_id"]:
+                updates.append((new, r["rowid"]))
+        with c:
+            c.executemany("UPDATE links SET dst_id=? WHERE rowid=?", updates)
+        self.resolver = res
+
+    # -- queries
+
+    def item(self, key: str):
+        source, rel = split_key(self.cfg, key)
+        return self.conn().execute("SELECT * FROM items WHERE source=? AND relpath=?", (source, rel)).fetchone()
+
+    def items_by_ids(self, ids: list[int]) -> list:
+        if not ids:
+            return []
+        rows = self.conn().execute(f"SELECT * FROM items WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+        by_id = {r["id"]: r for r in rows}
+        return [by_id[i] for i in ids if i in by_id]
+
+    def tags_of(self, item_id: int) -> list[str]:
+        return [r[0] for r in self.conn().execute("SELECT tag FROM tags WHERE item_id=? ORDER BY tag", (item_id,))]
+
+    def backlinks(self, item_id: int) -> list:
+        return self.conn().execute(
+            "SELECT DISTINCT i.* FROM links l JOIN items i ON i.id=l.src_id WHERE l.dst_id=? AND l.src_id!=?"
+            " ORDER BY i.title", (item_id, item_id)).fetchall()
+
+    def tag_filter_sql(self, tags: list[str]) -> tuple[str, list]:
+        sql, args = "", []
+        for t in tags:
+            sql += " AND i.id IN (SELECT item_id FROM tags WHERE tag=? OR tag LIKE ? ESCAPE '\\')"
+            args += [t, t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"]
+        return sql, args
+
+    def query(self, tags: list[str] = (), kinds: list[str] = (), limit: int | None = None,
+              order: str = "i.source, i.relpath") -> list:
+        sql, args = self.tag_filter_sql(list(tags))
+        if kinds:
+            sql += f" AND i.kind IN ({','.join('?' * len(kinds))})"
+            args += list(kinds)
+        sql = f"SELECT i.* FROM items i WHERE 1=1{sql} ORDER BY {order}"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        return self.conn().execute(sql, args).fetchall()
+
+    def collection_members(self, row) -> list[tuple[object, str]]:
+        """Hand-picked `items` in order, then `query` matches. Returns [(row|None, label)]."""
+        meta = json.loads(row["meta_json"] or "{}")
+        own_key = make_key(row["source"], row["relpath"])
+        out, seen = [], {row["id"]}
+        picked = meta.get("items") or []
+        for entry in picked if isinstance(picked, list) else [picked]:
+            label = str(entry).strip().removeprefix("[[").removesuffix("]]")
+            hit = self.resolver.get(self.resolver.resolve(label, own_key))
+            if hit is None:
+                out.append((None, label))
+            elif hit.id not in seen:
+                seen.add(hit.id)
+                out.append((hit.id, label))
+        q = meta.get("query")
+        if isinstance(q, dict):
+            tags = norm_tags(q.get("tags"))
+            kinds = q.get("kind") or []
+            kinds = [str(k).lower() for k in (kinds if isinstance(kinds, list) else [kinds])]
+            if tags or kinds:
+                for r in self.query(tags, kinds):
+                    if r["id"] not in seen:
+                        seen.add(r["id"])
+                        out.append((r["id"], r["title"]))
+        rows = {r["id"]: r for r in self.items_by_ids([i for i, _ in out if i is not None])}
+        return [(rows.get(i) if i is not None else None, label) for i, label in out]
+
+    def collections_containing(self, item_id: int) -> list:
+        return [c for c in self.query(kinds=["collection"], order="i.title")
+                if any(r is not None and r["id"] == item_id for r, _ in self.collection_members(c))]
+
+    def search(self, q: str, kind: str = "", tag: str = "", limit: int = 200) -> list:
+        words = re.findall(r"\w+", q)
+        tsql, targs = self.tag_filter_sql(norm_tags(tag))
+        ksql, kargs = (" AND i.kind=?", [kind]) if kind in ALL_KINDS else ("", [])
+        if not words:
+            if not (tsql or ksql):
+                return []
+            return self.conn().execute(f"SELECT i.*, '' AS snip FROM items i WHERE 1=1{tsql}{ksql}"
+                                       f" ORDER BY i.title LIMIT {limit}", targs + kargs).fetchall()
+        match = " ".join('"' + w.replace('"', '""') + '"*' for w in words)
+        return self.conn().execute(
+            "SELECT i.*, snippet(items_fts, 1, char(2), char(3), '…', 14) AS snip FROM items_fts f"
+            f" JOIN items i ON i.id=f.rowid WHERE items_fts MATCH ?{tsql}{ksql}"
+            f" ORDER BY bm25(items_fts, 5.0, 1.0, 2.0) LIMIT {limit}", [match] + targs + kargs).fetchall()
+
+    # -- thumbnails
+
+    def thumbnail(self, key: str) -> Path | None:
+        """Return a cached JPEG thumbnail path, generating it if needed. None means use an icon."""
+        sp = safe_path(self.cfg, key)
+        if not sp:
+            return None
+        kind = EXT_KIND.get(PurePosixPath(sp[1]).suffix.lower())
+        if kind not in ("image", "video") or (kind == "video" and not self.ffmpeg):
+            return None
+        st = sp[2].stat()
+        name = hashlib.sha1(f"{key}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()
+        out, fail = self.thumb_dir / f"{name}.jpg", self.thumb_dir / f"{name}.fail"
+        if out.exists():
+            return out
+        if fail.exists():
+            return None
+        tmp = self.thumb_dir / f"{name}.{os.getpid()}.{threading.get_ident()}.tmp.jpg"
+        try:
+            if kind == "image":
+                make_image_thumb(sp[2], tmp)
+            else:
+                make_video_thumb(self.ffmpeg, sp[2], tmp)
+            os.replace(tmp, out)
+            return out
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            fail.touch()
+            return None
+
+
+def make_image_thumb(src: Path, dst: Path):
+    from PIL import Image, ImageOps
+    with Image.open(src) as im:
+        im.draft("RGB", (THUMB_SIZE[0] * 2, THUMB_SIZE[1] * 2))  # fast JPEG decode on the Pi
+        im = ImageOps.exif_transpose(im)
+        im.thumbnail(THUMB_SIZE)
+        if im.mode not in ("RGB", "L"):
+            bg = Image.new("RGB", im.size, (128, 128, 128))
+            im = im.convert("RGBA")
+            bg.paste(im, mask=im.split()[-1])
+            im = bg
+        im.save(dst, "JPEG", quality=80)
+
+
+def make_video_thumb(ffmpeg: str, src: Path, dst: Path):
+    for seek in ("2", "0"):
+        subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", seek, "-i", str(src),
+                        "-frames:v", "1", "-vf", f"scale={THUMB_SIZE[0]}:-2", "-f", "image2", str(dst)],
+                       check=False, timeout=60, stdin=subprocess.DEVNULL, capture_output=True)
+        if dst.exists() and dst.stat().st_size > 0:
+            return
+    raise RuntimeError("ffmpeg produced no frame")
+
+
+# ---------------------------------------------------------------- UI helpers
+
+ICONS = {
+    "video": '<path d="M4 6h11v12H4z"/><path d="M15 10l5-3v10l-5-3z"/>',
+    "image": '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 17l-6-6-8 8"/>',
+    "audio": '<path d="M9 18V6l10-2v12"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="16" r="2"/>',
+    "page": '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/>',
+    "collection": '<rect x="3" y="3" width="8" height="8"/><rect x="13" y="3" width="8" height="8"/>'
+                  '<rect x="3" y="13" width="8" height="8"/><rect x="13" y="13" width="8" height="8"/>',
+    "folder": '<path d="M3 6h6l2 2h10v11H3z"/>',
+}
+
+
+def icon_svg(kind: str) -> str:
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#888"'
+            f' stroke-width="1.5" stroke-linejoin="round">{ICONS.get(kind, ICONS["page"])}</svg>')
+
+
+def qk(key: str) -> str:
+    return quote(key, safe="/:")
+
+
+def row_key(row) -> str:
+    return make_key(row["source"], row["relpath"])
+
+
+def href_for(key: str, kind: str) -> str:
+    prefix = {"page": "/page/", "collection": "/collection/"}.get(kind, "/item/")
+    return prefix + qk(key)
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return str(n)
+
+
+CSS = """
+:root{color-scheme:light dark;--bg:#fafafa;--fg:#1d1d1f;--mut:#6b6b70;--card:#fff;--bd:#ddd;--acc:#0a66c2;--bad:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#121214;--fg:#e8e8ea;--mut:#9a9aa2;--card:#1d1d21;--bd:#333;--acc:#6cb4ff;--bad:#ff7b6b}}
+*{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+header{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;padding:.6rem 1rem;border-bottom:1px solid var(--bd);background:var(--card);position:sticky;top:0;z-index:5}
+header .brand{font-weight:700;color:var(--fg)}header nav{display:flex;gap:.9rem;flex-wrap:wrap}
+header form{margin-left:auto;display:flex}input[type=search],select{font:inherit;padding:.35rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+input[type=search]{width:min(16rem,60vw)}
+main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3rem 0 .8rem;overflow-wrap:anywhere}h2{font-size:1.15rem;margin:1.5rem 0 .6rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:.8rem;padding:0;margin:0;list-style:none}
+.card{display:block;background:var(--card);border:1px solid var(--bd);border-radius:8px;overflow:hidden;color:var(--fg)}
+.card:focus{outline:3px solid var(--acc);outline-offset:1px}.card:hover{text-decoration:none;border-color:var(--acc)}
+.card .th{aspect-ratio:16/10;background:var(--bg);display:flex;align-items:center;justify-content:center}
+.card .th img{width:100%;height:100%;object-fit:cover}.card .th img.icon{width:40%;height:40%;object-fit:contain}
+.card .cap{padding:.35rem .5rem;font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card.broken{border-style:dashed;color:var(--bad)}
+.list .grid{grid-template-columns:1fr;gap:.3rem}.list .card{display:flex;align-items:center}
+.list .card .th{width:64px;flex:none;aspect-ratio:16/10}.list .card .cap{white-space:normal}
+.mut,small{color:var(--mut)}.crumbs{font-size:.9rem;margin-bottom:.4rem;overflow-wrap:anywhere}
+.tags{display:flex;flex-wrap:wrap;gap:.35rem;padding:0;margin:.4rem 0;list-style:none}
+a.tag{display:inline-block;padding:.05rem .5rem;border-radius:999px;border:1px solid var(--bd);font-size:.85rem;background:var(--card)}
+.cloud a.tag{margin:.15rem}
+.media{background:#000;border-radius:8px;overflow:hidden;text-align:center}.media video,.media img{max-width:100%;max-height:75vh;display:block;margin:0 auto}
+.media audio{width:100%;background:var(--card)}
+.note{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:.2rem 1rem;margin-top:1rem;overflow-wrap:anywhere}
+.note img,.note video{display:block;max-width:100%;max-height:60vh;margin:.5rem 0;border-radius:6px}.note audio{width:100%}
+.note pre{overflow:auto;background:var(--bg);padding:.6rem;border-radius:6px}.note table{border-collapse:collapse}.note td,.note th{border:1px solid var(--bd);padding:.2rem .5rem}
+.broken{color:var(--bad);text-decoration:line-through dotted;cursor:help}
+a.linkcard{display:block;border:1px solid var(--bd);border-left:4px solid var(--acc);border-radius:6px;padding:.4rem .7rem;margin:.4rem 0;color:var(--fg);background:var(--bg)}
+.hint{background:var(--card);border:1px solid var(--bd);border-left:4px solid #e0a000;padding:.4rem .7rem;border-radius:6px;margin:.6rem 0}
+.row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}.btn{font:inherit;padding:.3rem .8rem;border:1px solid var(--bd);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+.results li{margin:.6rem 0;list-style:none}.results ul{padding:0}mark{background:#ffe066;color:#000;border-radius:2px}
+.pager{display:flex;justify-content:space-between;margin:.6rem 0}
+"""
+
+JS = """
+document.addEventListener('keydown', e => {
+  const t = e.target, typing = t.matches && t.matches('input,textarea,select,[contenteditable]');
+  if (e.key === '/' && !typing) { const q = document.getElementById('q'); if (q) { e.preventDefault(); q.focus(); q.select(); } return; }
+  if (typing || e.altKey || e.ctrlKey || e.metaKey || (t.matches && t.matches('video,audio'))) return;
+  if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
+  const cards = [...document.querySelectorAll('.grid > li > a.card')];
+  const i = cards.indexOf(document.activeElement);
+  if (i >= 0 || (cards.length && !document.querySelector('a[rel=prev],a[rel=next]'))) {
+    e.preventDefault();
+    if (i < 0) { cards[0].focus(); return; }
+    let cols = cards.filter(c => c.offsetTop === cards[0].offsetTop).length || 1, j = i;
+    if (e.key === 'ArrowRight') j = i + 1; else if (e.key === 'ArrowLeft') j = i - 1;
+    else if (e.key === 'ArrowDown') j = i + cols; else j = i - cols;
+    if (cards[j]) cards[j].focus();
+    return;
+  }
+  const rel = {ArrowLeft: 'prev', ArrowRight: 'next'}[e.key];
+  const a = rel && document.querySelector('a[rel=' + rel + ']');
+  if (a) { e.preventDefault(); location.href = a.href; }
+});
+"""
+
+
+# ---------------------------------------------------------------- app
+
+def create_app(root: str | Path, scan: bool = True) -> FastHTML:
+    cfg = load_config(root)
+    lib = Library(cfg)
+    if scan:
+        lib.scan()
+    app = FastHTML(default_hdrs=False, sess_cls=None, secret_key="unused", canonical=False, title=cfg.title,
+                   hdrs=(Meta(charset="utf-8"), Meta(name="viewport", content="width=device-width, initial-scale=1"),
+                         Style(CSS), Script(src="/static/htmx.min.js", defer=True), Script(NotStr(JS))))
+    app.state.lib = lib
+    get = lambda path: app.route(path, methods=["GET"])  # noqa: E731
+    not_found = lambda: Response("Not found", status_code=404, media_type="text/plain")  # noqa: E731
+
+    def layout(title: str, *content, header_search: bool = True):
+        return (Title(f"{title} · {cfg.title}"),
+                Header(A(cfg.title, href="/", cls="brand"),
+                       Nav(A("Browse", href="/browse/"), A("Tags", href="/tags"), A("Collections", href="/collections")),
+                       Form(Input(type="search", name="q", id="q", placeholder="Search  ( / )", aria_label="Search"),
+                            action="/search", method="get", role="search") if header_search else ""),
+                Main(*content))
+
+    def thumb(row) -> object:
+        key = row_key(row)
+        if row["kind"] in ("image", "video"):
+            return Img(src=f"/thumb/{qk(key)}", alt="", loading="lazy")
+        return Img(src=f"/icon/{row['kind']}.svg", alt="", cls="icon")
+
+    def card(row, extra: str = "") -> object:
+        key = row_key(row)
+        return Li(A(Div(thumb(row), cls="th"), Div(row["title"], cls="cap", title=key),
+                    href=href_for(key, row["kind"]) + extra, cls="card", data_kind=row["kind"]))
+
+    def grid(rows, extra: str = "") -> object:
+        return Ul(*[card(r, extra) for r in rows], cls="grid") if rows else P("Nothing here yet.", cls="mut")
+
+    def tag_list(tags):
+        return Ul(*[Li(A(f"#{t}", href=tag_url(t), cls="tag")) for t in tags], cls="tags") if tags else ""
+
+    def render_md(body: str, from_key: str) -> NotStr:
+        res = lib.resolver
+
+        def render_wikilink(meta: dict) -> str:
+            m = WIKI_RE.match(meta["inner"])
+            target = (m.group("target") if m else meta["inner"]).strip()
+            alias = (m.group("alias") if m else None) or None
+            hit = res.get(res.resolve(target, from_key)) if target else None
+            label = html.escape(alias or (hit.title if hit and not meta["embed"] else target) or meta["inner"])
+            if hit is None:
+                raw = ("!" if meta["embed"] else "") + f"[[{meta['inner']}]]"
+                return f'<span class="broken" title="Unresolved link">{html.escape(raw)}</span>'
+            href, src = href_for(hit.key, hit.kind), "/raw/" + qk(hit.key)
+            if not meta["embed"]:
+                return f'<a class="wl" href="{href}">{label}</a>'
+            if hit.kind == "image":
+                width = f' width="{int(alias)}"' if alias and alias.isdigit() else ""
+                return f'<a href="{href}"><img src="{src}" alt="{html.escape(hit.title)}" loading="lazy"{width}></a>'
+            if hit.kind == "video":
+                return f'<video controls preload="metadata" src="{src}"></video>'
+            if hit.kind == "audio":
+                return f'<audio controls preload="metadata" src="{src}"></audio>'
+            return f'<a class="linkcard" href="{href}"><strong>{html.escape(hit.title)}</strong><br><small>{html.escape(hit.key)}</small></a>'
+
+        return NotStr(MD.render(body, {"render_wikilink": render_wikilink}))
+
+    def backlink_section(row):
+        rows = lib.backlinks(row["id"])
+        return Section(H2("Backlinks"), grid(rows)) if rows else ""
+
+    def crumbs(source: str, rel: str, last_is_file: bool = False):
+        parts = rel.split("/") if rel else []
+        root_label = "Home folder" if source == "main" else source
+        out = [A(root_label, href="/browse/" + ("" if source == "main" else qk(source + ":")))]
+        for i, p in enumerate(parts):
+            out.append(Span(" / "))
+            sub = "/".join(parts[: i + 1])
+            out.append(Span(p) if (last_is_file and i == len(parts) - 1)
+                       else A(p, href="/browse/" + qk(make_key(source, sub))))
+        return Div(*out, cls="crumbs")
+
+    # -- routes
+
+    @get("/static/htmx.min.js")
+    def htmx_js():
+        return FileResponse(APP_DIR / "static" / "htmx.min.js", media_type="text/javascript",
+                            headers={"Cache-Control": "public, max-age=604800"})
+
+    @get("/icon/{kind}.svg")
+    def icon(kind: str):
+        return Response(icon_svg(kind), media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+    @get("/")
+    def home():
+        c = lib.conn()
+        recent = lib.query(kinds=list(MEDIA_KINDS), limit=12, order="i.mtime DESC")
+        tags = c.execute("SELECT tag, COUNT(*) n FROM tags GROUP BY tag ORDER BY n DESC, tag LIMIT 60").fetchall()
+        cols = lib.query(kinds=["collection"], order="i.title")
+        s = lib.last_scan
+        return layout(cfg.title,
+                      H1(cfg.title),
+                      Form(Input(type="search", name="q", placeholder="Search titles, notes and paths",
+                                 aria_label="Search", style="width:100%"), action="/search", method="get"),
+                      Div(Button("Rescan", cls="btn", hx_post="/rescan", hx_target="#scan", hx_swap="innerHTML"),
+                          Span(f"{s.get('total', 0)} items indexed" + (f" in {s['seconds']}s" if s else ""),
+                               id="scan", cls="mut"),
+                          Span("· ffmpeg not found: video posters off" if not lib.ffmpeg else "", cls="mut"),
+                          cls="row", style="margin:.6rem 0"),
+                      H2("Recent"), grid(recent),
+                      H2("Tags"), Div(*[A(f"#{r['tag']} ", Small(r["n"]), href=tag_url(r["tag"]), cls="tag") for r in tags],
+                                      cls="cloud") if tags else P("No tags yet.", cls="mut"),
+                      H2("Collections"), grid(cols))
+
+    @app.route("/rescan", methods=["POST"])
+    def rescan(req):
+        s = lib.scan()
+        msg = ("A scan is already running." if s.get("busy") else
+               f"{s['total']} items · {s['added']} added, {s['updated']} updated, {s['removed']} removed in {s['seconds']}s")
+        if req.headers.get("HX-Request"):
+            return Span(msg)
+        return RedirectResponse("/", status_code=303)
+
+    @get("/browse")
+    def browse_root():
+        return RedirectResponse("/browse/", status_code=307)
+
+    @get("/browse/{path:path}")
+    def browse(path: str, view: str = ""):
+        sp = safe_path(cfg, path, want="dir")
+        if not sp:
+            return not_found()
+        source, rel, abspath = sp
+        dirs = []
+        try:
+            for e in sorted(os.scandir(abspath), key=lambda e: e.name.lower()):
+                sub = f"{rel}/{e.name}" if rel else e.name
+                if (e.name.startswith(".") or is_ignored(cfg, sub) or (not cfg.follow_symlinks and e.is_symlink())
+                        or not e.is_dir() or (source == "main" and sub == SIDECAR_DIR)):
+                    continue
+                dirs.append(e.name)
+        except OSError:
+            pass
+        rows = lib.conn().execute("SELECT * FROM items i WHERE source=? AND dir=? ORDER BY lower(relpath)",
+                                  (source, rel)).fetchall()
+        view = "list" if view == "list" else "grid"
+        other = "grid" if view == "list" else "list"
+        listing = Div(
+            Div(A(f"Show as {other}", href=f"?view={other}", hx_get=f"?view={other}", hx_target="#listing",
+                  hx_select="#listing", hx_swap="outerHTML", hx_push_url="true"), cls="row"),
+            H2("Folders") if dirs else "",
+            Ul(*[Li(A(Div(Img(src="/icon/folder.svg", alt="", cls="icon"), cls="th"), Div(d, cls="cap"),
+                      href="/browse/" + qk(make_key(source, f"{rel}/{d}" if rel else d)), cls="card"))
+                 for d in dirs], cls="grid") if dirs else "",
+            H2("Files") if dirs else "", grid(rows),
+            id="listing", cls=view)
+        others = [Li(A(f"Source: {s}", href="/browse/" + qk(s + ":"))) for s in cfg.sources if s != "main"]
+        title = rel.rsplit("/", 1)[-1] if rel else ("Home folder" if source == "main" else source)
+        return layout(title, crumbs(source, rel), H1(title),
+                      Ul(*others) if (others and not rel and source == "main") else "", listing)
+
+    def neighbours(row, in_key: str):
+        """(prev, next, suffix) within a collection (?in=) or else the item's folder."""
+        seq, suffix = None, ""
+        if in_key:
+            col = lib.item(in_key)
+            if col and col["kind"] == "collection":
+                seq = [r for r, _ in lib.collection_members(col) if r is not None]
+                suffix = "?" + urlencode({"in": in_key})
+        if seq is None:
+            seq = lib.conn().execute("SELECT * FROM items WHERE source=? AND dir=? AND kind IN"
+                                     " ('video','image','audio') ORDER BY lower(relpath)",
+                                     (row["source"], row["dir"])).fetchall()
+        ids = [r["id"] for r in seq]
+        if row["id"] not in ids:
+            return None, None, suffix
+        i = ids.index(row["id"])
+        return (seq[i - 1] if i > 0 else None), (seq[i + 1] if i + 1 < len(seq) else None), suffix
+
+    @get("/item/{path:path}")
+    def item(path: str, req):
+        row = lib.item(path)
+        if not row or not safe_path(cfg, path):
+            return not_found()
+        if row["kind"] in ("page", "collection"):
+            return RedirectResponse(href_for(path, row["kind"]), status_code=307)
+        in_key = req.query_params.get("in", "")
+        key, src = path, "/raw/" + qk(path)
+        if row["kind"] == "video":
+            tracks = []
+            sp = safe_path(cfg, path)
+            stem = sp[2].name.rsplit(".", 1)[0]
+            for f in sorted(sp[2].parent.glob(glob_escape(stem) + "*.vtt")):
+                lang = f.name[len(stem):-4].strip(".") or "en"
+                rel = f"{row['dir']}/{f.name}" if row["dir"] else f.name
+                tracks.append(f'<track kind="subtitles" src="/raw/{qk(make_key(row["source"], rel))}"'
+                              f' srclang="{html.escape(lang[:8])}" label="{html.escape(lang)}"'
+                              f'{" default" if not tracks else ""}>')
+            player = NotStr(f'<video controls preload="metadata" playsinline src="{src}">{"".join(tracks)}</video>')
+        elif row["kind"] == "audio":
+            player = NotStr(f'<audio controls preload="metadata" src="{src}"></audio>')
+        else:
+            player = A(Img(src=src, alt=row["title"]), href=src)
+        ext = PurePosixPath(row["relpath"]).suffix.lower()
+        absurl = str(req.base_url).rstrip("/") + src
+        hint = Div("This format (", ext, ") may not play in this browser. Download it or open it in VLC.",
+                   cls="hint") if ext in (".mkv", ".avi") else ""
+        prev, nxt, suffix = neighbours(row, in_key)
+        meta = json.loads(row["meta_json"] or "{}")
+        facts = [f"{human_size(row['size'])}", time.strftime("%Y-%m-%d", time.localtime(row["mtime"]))]
+        if meta.get("date"):
+            facts.insert(0, f"date {meta['date']}")
+        if meta.get("rating"):
+            facts.insert(1, "★" * min(int(meta["rating"]), 5) if str(meta["rating"]).isdigit() else str(meta["rating"]))
+        cols = lib.collections_containing(row["id"])
+        return layout(row["title"],
+                      crumbs(row["source"], row["relpath"], last_is_file=True),
+                      Div(A("← prev", href=href_for(row_key(prev), prev["kind"]) + suffix, rel="prev") if prev else Span(),
+                          A("next →", href=href_for(row_key(nxt), nxt["kind"]) + suffix, rel="next") if nxt else Span(),
+                          cls="pager"),
+                      Figure(player, cls="media", style="margin:0"), hint,
+                      H1(row["title"]),
+                      Div(Span(" · ".join(facts), cls="mut"), A("Download", href=src + "?dl=1"),
+                          A("Open in VLC", href="vlc://" + absurl) if row["kind"] != "image" else "", cls="row"),
+                      tag_list(lib.tags_of(row["id"])),
+                      Div(render_md(row["body"], key), cls="note") if (row["body"] or "").strip() else
+                      P("No note yet. Add one as ", Span(f"{row['relpath'].rsplit('/', 1)[-1]}.md", style="font-family:monospace"),
+                        " beside the file.", cls="mut"),
+                      backlink_section(row),
+                      Section(H2("In collections"), grid(cols)) if cols else "")
+
+    @get("/page/{path:path}")
+    def page(path: str):
+        row = lib.item(path)
+        if not row or row["kind"] not in ("page", "collection") or not safe_path(cfg, path):
+            return not_found()
+        return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True),
+                      H1(row["title"]) if not re.match(r"\s*#\s", row["body"] or "") else "",
+                      tag_list(lib.tags_of(row["id"])),
+                      Div(render_md(row["body"] or "", path), cls="note"),
+                      backlink_section(row))
+
+    @get("/tags")
+    def tags():
+        rows = lib.conn().execute("SELECT tag, COUNT(*) n FROM tags GROUP BY tag ORDER BY tag").fetchall()
+        return layout("Tags", H1("Tags"),
+                      Ul(*[Li(A(f"#{r['tag']}", href=tag_url(r["tag"]), cls="tag"), Small(f" {r['n']}"),
+                              style=f"margin-left:{r['tag'].count('/') * 1.2}rem") for r in rows],
+                         style="list-style:none;padding:0") if rows else P("No tags yet.", cls="mut"))
+
+    @get("/tag/{tag:path}")
+    def tag(tag: str):
+        t = norm_tags(tag)
+        if not t:
+            return not_found()
+        rows = lib.query([t[0]], order="i.title")
+        nested = lib.conn().execute("SELECT DISTINCT tag FROM tags WHERE tag LIKE ? ESCAPE '\\' ORDER BY tag",
+                                    (t[0].replace("%", "\\%").replace("_", "\\_") + "/%",)).fetchall()
+        return layout(f"#{t[0]}", H1(f"#{t[0]}"), tag_list([r[0] for r in nested]),
+                      P(f"{len(rows)} items, including nested tags.", cls="mut"), grid(rows))
+
+    @get("/collections")
+    def collections():
+        return layout("Collections", H1("Collections"), grid(lib.query(kinds=["collection"], order="i.title")))
+
+    @get("/collection/{path:path}")
+    def collection(path: str):
+        row = lib.item(path)
+        if not row or row["kind"] != "collection" or not safe_path(cfg, path):
+            return not_found()
+        members = lib.collection_members(row)
+        extra = "?" + urlencode({"in": path})
+        cards = [card(r, extra) if r is not None else
+                 Li(Span(Div(Img(src="/icon/page.svg", alt="", cls="icon"), cls="th"),
+                         Div(f"Missing: {label}", cls="cap"), cls="card broken", title="Unresolved item"))
+                 for r, label in members]
+        return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True), H1(row["title"]),
+                      tag_list(lib.tags_of(row["id"])),
+                      Div(render_md(row["body"], path), cls="note") if (row["body"] or "").strip() else "",
+                      H2(f"{sum(r is not None for r, _ in members)} items"),
+                      Ul(*cards, cls="grid") if cards else P("Empty collection.", cls="mut"),
+                      backlink_section(row))
+
+    @get("/search")
+    def search(req, q: str = "", kind: str = "", tag: str = ""):
+        rows = lib.search(q, kind, tag)
+
+        def snip(s: str):
+            return NotStr(html.escape(s or "").replace("\x02", "<mark>").replace("\x03", "</mark>"))
+
+        results = Div(
+            P(f"{len(rows)} result{'' if len(rows) == 1 else 's'}" if (q or kind or tag) else "Type to search.", cls="mut"),
+            Ul(*[Li(A(r["title"], href=href_for(row_key(r), r["kind"])), Small(f"  {r['kind']} · {row_key(r)}"),
+                    Div(snip(r["snip"])) if r["snip"] else "") for r in rows]),
+            id="results", cls="results")
+        if req.headers.get("HX-Request") and req.headers.get("HX-Target") == "results":
+            return results
+        all_tags = [r[0] for r in lib.conn().execute("SELECT DISTINCT tag FROM tags ORDER BY tag")]
+        form = Form(
+            Input(type="search", name="q", id="q", value=q, placeholder="Search", aria_label="Search", autofocus=True,
+                  hx_get="/search", hx_trigger="input changed delay:300ms, search", hx_target="#results",
+                  hx_swap="outerHTML", hx_include="closest form", hx_push_url="true"),
+            Select(Option("any kind", value=""), *[Option(k, value=k, selected=(k == kind)) for k in ALL_KINDS],
+                   name="kind", aria_label="Kind", hx_get="/search", hx_target="#results", hx_swap="outerHTML",
+                   hx_include="closest form", hx_push_url="true"),
+            Select(Option("any tag", value=""), *[Option(t, value=t, selected=(t == tag)) for t in all_tags],
+                   name="tag", aria_label="Tag", hx_get="/search", hx_target="#results", hx_swap="outerHTML",
+                   hx_include="closest form", hx_push_url="true"),
+            Button("Search", cls="btn"), action="/search", method="get", cls="row")
+        return layout(f"Search: {q}" if q else "Search", H1("Search"), form, results, header_search=False)
+
+    @get("/raw/{path:path}")
+    def raw(path: str, dl: str = ""):
+        sp = safe_path(cfg, path)
+        if not sp:
+            return not_found()
+        headers = {"Cache-Control": "private, max-age=3600"}
+        name = sp[2].name
+        if dl:
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name)}"
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        if mime.startswith("text/") and mime != "text/vtt":
+            mime = "text/plain; charset=utf-8"  # never let a served file run as HTML
+        headers["X-Content-Type-Options"] = "nosniff"
+        return FileResponse(sp[2], media_type=mime, headers=headers)
+
+    thumb_sem = asyncio.Semaphore(2)
+
+    @get("/thumb/{path:path}")
+    async def thumb_route(path: str):
+        if not safe_path(cfg, path):
+            return not_found()
+        async with thumb_sem:
+            out = await asyncio.to_thread(lib.thumbnail, path)
+        if out is None:
+            kind = EXT_KIND.get(PurePosixPath(path).suffix.lower(), "page")
+            return Response(icon_svg(kind), media_type="image/svg+xml", headers={"Cache-Control": "no-cache"})
+        return FileResponse(out, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+    return app
+
+
+def glob_escape(s: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", s)
+
+
+def app_factory() -> FastHTML:
+    """Entry point for `--reload`, which re-imports this module in a subprocess."""
+    return create_app(os.environ.get("MEDIA_NOTES_ROOT", "."))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Browse and play a folder of media and Markdown notes.")
+    ap.add_argument("root", nargs="?", default=".", help="media root (default: current directory)")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address; use 0.0.0.0 for LAN access")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--reload", action="store_true", help="restart when app.py changes")
+    args = ap.parse_args()
+    root = Path(args.root).expanduser().resolve()
+    if not root.is_dir():
+        ap.error(f"not a directory: {root}")
+    import uvicorn
+    print(f"media-notes: serving {root} on http://{args.host}:{args.port}")
+    if args.reload:
+        os.environ["MEDIA_NOTES_ROOT"] = str(root)
+        uvicorn.run("app:app_factory", factory=True, host=args.host, port=args.port, reload=True,
+                    reload_dirs=[str(APP_DIR)], reload_includes=["app.py"], app_dir=str(APP_DIR))
+    else:
+        uvicorn.run(create_app(root), host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
