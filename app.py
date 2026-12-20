@@ -864,8 +864,13 @@ class Library:
         self.watch["last"] = dict(result, at=time.time())
         return result
 
-    def start_watcher(self, fallback_minutes: int = 10):
-        """Watch every source in a background thread (inotify on Linux, so idle costs nothing)."""
+    def start_watcher(self, delay: float = 10, fallback_minutes: int = 10):
+        """Watch every source in a background thread (inotify on Linux, so idle costs nothing).
+
+        Changes are handled once nothing has changed for `delay` seconds, so a long copy is
+        indexed once at the end, not file by file; during non-stop changes, at least every minute.
+        """
+        self.watch["delay"] = delay
         self.watch["stop"] = stop = threading.Event()
 
         def run():
@@ -875,7 +880,8 @@ class Library:
                 import watchfiles
                 self.watch["state"] = "watching"
                 for changes in watchfiles.watch(*roots, watch_filter=lambda _c, p: self._locate(p) is not None,
-                                                debounce=1500, stop_event=stop, raise_interrupt=False):
+                                                step=int(delay * 1000), debounce=max(60_000, int(delay * 6000)),
+                                                stop_event=stop, raise_interrupt=False):
                     try:
                         self.apply_changes({p for _, p in changes})
                     except Exception as e:  # keep watching; the next scan will catch up
@@ -1814,13 +1820,13 @@ document.addEventListener('keydown', e => {
 
 # ---------------------------------------------------------------- app
 
-def create_app(root: str | Path, scan: bool = True, watch: bool = False) -> FastHTML:
+def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_delay: float = 10) -> FastHTML:
     cfg = load_config(root)
     lib = Library(cfg)
     if scan:
         lib.scan()
     if watch:
-        lib.start_watcher()
+        lib.start_watcher(watch_delay)
     app = FastHTML(default_hdrs=False, sess_cls=None, secret_key="unused", canonical=False, title=cfg.title,
                    hdrs=(Meta(charset="utf-8"), Meta(name="viewport", content="width=device-width, initial-scale=1"),
                          Style(CSS), Script(src="/static/htmx.min.js", defer=True), Script(NotStr(JS))))
@@ -2775,7 +2781,8 @@ def glob_escape(s: str) -> str:
 
 def app_factory() -> FastHTML:
     """Entry point for `--reload`, which re-imports this module in a subprocess."""
-    return create_app(os.environ.get("MEDIA_NOTES_ROOT", "."), watch=os.environ.get("MEDIA_NOTES_WATCH") == "1")
+    return create_app(os.environ.get("MEDIA_NOTES_ROOT", "."), watch=os.environ.get("MEDIA_NOTES_WATCH") == "1",
+                      watch_delay=float(os.environ.get("MEDIA_NOTES_WATCH_DELAY", "10")))
 
 
 def main():
@@ -2785,19 +2792,25 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--reload", action="store_true", help="restart when app.py changes")
     ap.add_argument("--no-watch", action="store_true", help="don't watch the media folders for changes")
+    ap.add_argument("--watch-delay", type=float, default=10, metavar="SECONDS",
+                    help="update the index once files have been quiet this long (default 10)")
     args = ap.parse_args()
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
         ap.error(f"not a directory: {root}")
+    if not 0.1 <= args.watch_delay <= 600:
+        ap.error("--watch-delay must be between 0.1 and 600 seconds")
     import uvicorn
     print(f"media-notes: serving {root} on http://{args.host}:{args.port}")
     if args.reload:
         os.environ["MEDIA_NOTES_ROOT"] = str(root)
         os.environ["MEDIA_NOTES_WATCH"] = "0" if args.no_watch else "1"
+        os.environ["MEDIA_NOTES_WATCH_DELAY"] = str(args.watch_delay)
         uvicorn.run("app:app_factory", factory=True, host=args.host, port=args.port, reload=True,
                     reload_dirs=[str(APP_DIR)], reload_includes=["app.py"], app_dir=str(APP_DIR))
     else:
-        uvicorn.run(create_app(root, watch=not args.no_watch), host=args.host, port=args.port)
+        uvicorn.run(create_app(root, watch=not args.no_watch, watch_delay=args.watch_delay),
+                    host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

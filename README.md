@@ -81,13 +81,15 @@ uv run app.py sample-root --port 8080 --reload      # restart when app.py change
 
 - The default bind is `127.0.0.1:8000`. Other devices can only connect with `--host 0.0.0.0`. There's no login, so keep it on your home network and never forward the port to the internet.
 - The first run creates `.media-notes/` inside the media folder (index, thumbnails, settings, optional config). It's kept between runs and only changed files are re-read, so start-up stays quick. Deleting it is safe, since the next start rebuilds the index and thumbnails, but you lose your saved filters (`settings.yaml`) and need to run **Read media info** again.
-- Changes you make outside the app (copying, renaming or deleting files in a file manager, editing notes in Obsidian) show up by themselves within a couple of seconds. See [Watching for changes](#watching-for-changes).
+- Changes you make outside the app (copying, renaming or deleting files in a file manager, editing notes in Obsidian) show up by themselves about 10 seconds after they finish. See [Watching for changes](#watching-for-changes).
 
 ## Watching for changes
 
 While the app runs, it watches every folder under the media root, all the way down, and keeps the index up to date.
 
-- **Cheap:** it uses the operating system's change notifications (inotify on Linux, the Pi included), so nothing is polled and an idle server uses next to no CPU. Bursts of changes, such as copying a folder of photos, are gathered up for 1.5 seconds and handled together.
+- **Cheap:** it uses the operating system's change notifications (inotify on Linux, the Pi included), so nothing is polled and an idle server uses next to no CPU.
+- **Waits for quiet:** the index is updated once nothing has changed for 10 seconds. A long copy (a folder of photos, a big video) is indexed once at the end, not file by file or while a video is half-copied. If changes never stop, it still updates at least once a minute. Change the wait with `--watch-delay 3` (seconds) if you'd rather see new files sooner.
+- **Light:** on a laptop with 10,000 files, one update takes about 25 ms and a folder rename about a quarter of a second. Expect a Pi to be 5 to 10 times slower, which is still well under the 10-second wait.
 - **Targeted:** a changed file, note or sidecar re-indexes just that item. A folder added, renamed or deleted triggers the normal scan, which only looks at names, sizes and dates and re-reads only what changed.
 - **Never rebuilt from scratch:** `.media-notes/index.db` is updated in place, never deleted.
 - **Rescan** on the home page is still there if you ever want to force a check. The home page says "watching for changes" when the watcher is running.

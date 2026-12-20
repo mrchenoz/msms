@@ -906,7 +906,7 @@ def test_watcher_picks_up_new_files(lib_root):
     pytest.importorskip("watchfiles")
     lib = app_mod.Library(app_mod.load_config(lib_root))
     lib.scan()
-    lib.start_watcher()
+    lib.start_watcher(delay=0.5)
     try:
         time.sleep(0.5)  # let inotify set up
         (lib_root / "clips/deep/er").mkdir(parents=True)

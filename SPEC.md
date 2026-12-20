@@ -162,7 +162,7 @@ media_info(source, relpath, sig, width, height, duration, codec)
 
 - On start: walk all sources, upsert rows where `mtime` or `size` changed, delete rows for missing files.
 - A "Rescan" button in the UI and `POST /rescan` do the same on demand.
-- File watching (`watchfiles`) is a later milestone, not v0. Added in v2: a background thread watches every source recursively (inotify), debounces for 1.5 s, re-indexes just the changed items, and falls back to the stat-only scan when folders change. If watching fails it rescans every 10 minutes. `--no-watch` turns it off.
+- File watching (`watchfiles`) is a later milestone, not v0. Added in v2: a background thread watches every source recursively (inotify), acts after 10 s of quiet (`--watch-delay`, at least once a minute during non-stop changes), re-indexes just the changed items, and falls back to the stat-only scan when folders change. If watching fails it rescans every 10 minutes. `--no-watch` turns it off.
 - `index.db` is a persistent cache, updated in place and never deleted by the app. Files and frontmatter remain the source of truth; only media info is unique to the index, and it can be read again.
 - Never hash file contents during scan. Large media on a Pi makes that too slow.
 
