@@ -37,7 +37,7 @@ from urllib.parse import quote, urlencode
 
 import frontmatter
 import yaml
-from fasthtml.common import (A, Button, Datalist, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
+from fasthtml.common import (A, Button, Datalist, Dialog, Kbd, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
                              Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
                              Span, Style, Title, Ul, FastHTML)
 from markdown_it import MarkdownIt
@@ -876,8 +876,20 @@ CSS = """
 a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
 header{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;padding:.6rem 1rem;border-bottom:1px solid var(--bd);background:var(--card);position:sticky;top:0;z-index:5}
 header .brand{font-weight:700;color:var(--fg)}header nav{display:flex;gap:.9rem;flex-wrap:wrap}
-header form{margin-left:auto;display:flex}input[type=search],select{font:inherit;padding:.35rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
-input[type=search]{width:min(16rem,60vw)}
+.searchbtn{margin-left:auto;display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .7rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--mut);min-width:9rem;justify-content:space-between}
+.searchbtn:hover{text-decoration:none;border-color:var(--acc)}
+kbd{font:.75rem ui-monospace,monospace;padding:.05rem .35rem;border:1px solid var(--bd);border-bottom-width:2px;border-radius:4px;background:var(--card);color:var(--mut)}
+dialog#palette{width:min(42rem,94vw);max-height:80vh;margin:10vh auto auto;padding:0;border:1px solid var(--bd);border-radius:10px;background:var(--card);color:var(--fg);box-shadow:0 20px 50px rgba(0,0,0,.35);display:none;flex-direction:column}
+dialog#palette[open]{display:flex}dialog#palette::backdrop{background:rgba(0,0,0,.45)}
+#palette form{border-bottom:1px solid var(--bd)}#palette input{width:100%;border:0;border-radius:0;padding:.9rem 1rem;font-size:1.1rem;background:transparent;outline:none}
+#pres{overflow:auto}#pres ul{list-style:none;margin:0;padding:.3rem}#pres p{margin:.6rem 1rem}
+#pres a.hit{display:block;padding:.45rem .7rem;border-radius:6px;color:var(--fg)}#pres a.hit:hover,#pres a.hit.act{background:var(--bg);text-decoration:none;outline:2px solid var(--acc)}
+#pres a.hit small{color:var(--mut)}#pres .sn{font-size:.85rem;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pres a.all{display:block;padding:.5rem 1rem;border-top:1px solid var(--bd)}
+#palette .keys{display:flex;gap:1rem;padding:.4rem 1rem;border-top:1px solid var(--bd);font-size:.8rem;color:var(--mut)}
+@media (max-width:620px){#palette .keys{display:none}dialog#palette{margin-top:4vh}.searchbtn{min-width:0}}
+input[type=search],select{font:inherit;padding:.35rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+input[type=search]{width:min(16rem,100%)}
 main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3rem 0 .8rem;overflow-wrap:anywhere}h2{font-size:1.15rem;margin:1.5rem 0 .6rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:.8rem;padding:0;margin:0;list-style:none}
 .card{display:block;background:var(--card);border:1px solid var(--bd);border-radius:8px;overflow:hidden;color:var(--fg)}
@@ -931,9 +943,37 @@ a.linkcard{display:block;border:1px solid var(--bd);border-left:4px solid var(--
 """
 
 JS = """
+function openPalette() {
+  const d = document.getElementById('palette'), q = document.getElementById('pq');
+  if (!d || d.open) return;
+  d.showModal(); q.focus(); q.select();
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('#searchbtn');
+  if (b) { e.preventDefault(); openPalette(); return; }
+  const d = document.getElementById('palette');
+  if (d && e.target === d) d.close();  // click on the backdrop
+});
 document.addEventListener('keydown', e => {
+  const d = document.getElementById('palette');
+  if (d && d.open && e.target.id === 'pq') {
+    const hits = [...d.querySelectorAll('#pres a.hit')], i = hits.findIndex(a => a.classList.contains('act'));
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!hits.length) return;
+      const j = e.key === 'ArrowDown' ? Math.min(i + 1, hits.length - 1) : Math.max(i - 1, -1);
+      hits.forEach(a => a.classList.remove('act'));
+      if (j >= 0) { hits[j].classList.add('act'); hits[j].scrollIntoView({block: 'nearest'}); }
+    } else if (e.key === 'Enter' && i >= 0) { e.preventDefault(); location.href = hits[i].href; }
+    return;
+  }
   const t = e.target, typing = t.matches && t.matches('input,textarea,select,[contenteditable]');
-  if (e.key === '/' && !typing) { const q = document.getElementById('q'); if (q) { e.preventDefault(); q.focus(); q.select(); } return; }
+  if ((e.key === '/' && !typing) || (e.key === 'k' && (e.ctrlKey || e.metaKey))) {
+    const q = document.getElementById('q');  // the search page has its own box
+    e.preventDefault();
+    if (q) { q.focus(); q.select(); } else openPalette();
+    return;
+  }
   if (typing || e.altKey || e.ctrlKey || e.metaKey || (t.matches && t.matches('video,audio'))) return;
   if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
   const cards = [...document.querySelectorAll('.grid > li > a.card, .folders > li > a, .rows > li > a')];
@@ -982,9 +1022,18 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                 Header(A(cfg.title, href="/", cls="brand"),
                        Nav(A("Browse", href="/browse/"), A("Tags", href="/tags"), A("Collections", href="/collections"),
                            A("Settings", href="/settings")),
-                       Form(Input(type="search", name="q", id="q", placeholder="Search  ( / )", aria_label="Search"),
-                            action="/search", method="get", role="search") if header_search else ""),
-                Main(*content))
+                       A("Search ", Kbd("/"), href="/search", cls="searchbtn", id="searchbtn",
+                         aria_label="Search everything (shortcut /)", aria_haspopup="dialog") if header_search else ""),
+                Main(*content),
+                Dialog(Form(Input(type="search", name="q", id="pq", placeholder="Search titles, notes and paths",
+                                  aria_label="Search everything", autocomplete="off", hx_get="/search",
+                                  hx_trigger="input changed delay:200ms, search", hx_target="#pres",
+                                  hx_swap="innerHTML", hx_sync="this:replace"),
+                            action="/search", method="get", role="search"),
+                       Div(id="pres", role="listbox", aria_label="Results"),
+                       Div(Span(Kbd("↑"), Kbd("↓"), " move"), Span(Kbd("Enter"), " open"),
+                           Span(Kbd("Esc"), " close"), cls="keys"),
+                       id="palette", aria_label="Search"))
 
     def thumb(row) -> object:
         key = row_key(row)
@@ -1463,7 +1512,18 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             Ul(*[Li(A(r["title"], href=href_for(row_key(r), r["kind"])), Small(f"  {r['kind']} · {row_key(r)}"),
                     Div(snip(r["snip"])) if r["snip"] else "") for r in rows]),
             id="results", cls="results")
-        if req.headers.get("HX-Request") and req.headers.get("HX-Target") == "results":
+        target = req.headers.get("HX-Target") if req.headers.get("HX-Request") else None
+        if target == "pres":
+            if not q.strip():
+                return P("Type to search titles, notes and paths.", cls="mut")
+            top = rows[:12]
+            return (Ul(*[Li(A(Span(r["title"]), Small(f"  {r['kind']} · {row_key(r)}"),
+                              Div(snip(r["snip"]), cls="sn") if r["snip"] else "",
+                              href=href_for(row_key(r), r["kind"]), cls="hit", role="option")) for r in top])
+                    if top else P("No results.", cls="mut"),
+                    A(f"See all {len(rows)} results" if len(rows) > len(top) else "Open the search page",
+                      href="/search?" + urlencode({"q": q}), cls="all"))
+        if target == "results":
             return results
         all_tags = [r[0] for r in lib.conn().execute("SELECT DISTINCT tag FROM tags ORDER BY tag")]
         form = Form(

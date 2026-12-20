@@ -175,7 +175,7 @@ Settings also sets the default view and sort. Everything is saved in one file, `
 
 ## Keyboard
 
-- `/` focuses search.
+- `/` (or `Ctrl+K`, `⌘K` on a Mac) opens search in the middle of the screen, from any page. Results appear as you type; `↑` `↓` pick one, `Enter` opens it, and `Enter` with nothing picked opens the full search page with kind and tag filters. `Esc` closes it. On a phone, tap **Search** in the top bar.
 - Arrow keys move between cards in a grid.
 - On an item page, `←` and `→` go to the previous and next item in the folder, or in the collection you opened it from.
 

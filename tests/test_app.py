@@ -441,3 +441,16 @@ def test_settings_defaults_apply(client):
     assert "grid files" in html and '<option value="date-desc" selected>' in html
     client.post("/settings/defaults", data={"default_view": "nonsense"})
     assert "grid files" in client.get("/browse/photos").text  # invalid value ignored
+
+
+# ---------------------------------------------------------------- search palette
+
+def test_search_palette(client):
+    html = client.get("/browse/").text
+    assert 'id="searchbtn"' in html and '<dialog' in html and 'id="palette"' in html and 'name="q" id="q"' not in html
+    hx = {"HX-Request": "true", "HX-Target": "pres"}
+    frag = client.get("/search", params={"q": "wobbegong"}, headers=hx).text
+    assert 'class="hit"' in frag and "/item/clips/bondi-beach.mp4" in frag and "<html" not in frag
+    assert "No results." in client.get("/search", params={"q": "zzzqqq"}, headers=hx).text
+    assert "Type to search" in client.get("/search", params={"q": ""}, headers=hx).text
+    assert 'name="q" id="q"' in client.get("/search").text  # the full page keeps its own box
