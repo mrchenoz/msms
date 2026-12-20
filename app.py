@@ -1761,7 +1761,10 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .managebar{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--card);border-top:1px solid var(--bd);box-shadow:0 -6px 20px rgba(0,0,0,.12);
   display:flex;flex-wrap:wrap;gap:.5rem .9rem;align-items:center;justify-content:center;padding:.6rem 1rem}
 .managebar .count{font-weight:600;min-width:7rem}.managebar .grp,.manage1 .grp{display:flex;gap:.3rem}
-.managebar input,.manage1 input{font:inherit;padding:.3rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg);width:13rem}
+.managebar input,.manage1 input{font:inherit;font-size:1rem;min-height:2.5rem;padding:.4rem .7rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg);flex:1;min-width:0}
+.managebar .grp,.manage1 .grp{flex:1 1 12rem;max-width:20rem}.managebar .grp.ren{flex:5 1 30rem;max-width:60rem}.manage1 .grp.ren{flex-basis:100%;max-width:none}
+.managebar .grp .btn,.manage1 .grp .btn{flex:none}
+@media (max-width:640px){.managebar .grp,.manage1 .grp{flex-basis:100%;max-width:none}}
 body:has(.managebar) main{padding-bottom:8rem}
 .manage1{display:flex;flex-wrap:wrap;gap:.5rem .9rem;align-items:center}
 details.manage{margin:1.5rem 0;border:1px solid var(--bd);border-radius:8px;padding:.5rem .9rem;background:var(--card)}
@@ -1810,6 +1813,12 @@ document.addEventListener('change', e => {
   if (e.target.matches('input.pick, #pickall')) manageUpdate();
 });
 document.addEventListener('input', e => { if (e.target.matches('input.mname')) e.target.dataset.touched = '1'; });
+document.addEventListener('focusin', e => {  // select the name but not the extension, like a file manager
+  const t = e.target;
+  if (!t.matches || !t.matches('input.mname') || t.dataset.touched) return;
+  const dot = t.value.lastIndexOf('.');
+  setTimeout(() => t.setSelectionRange(0, dot > 0 ? dot : t.value.length), 0);
+});
 document.addEventListener('submit', e => {
   const b = e.submitter;
   if (b && b.value === 'delete') {
@@ -2299,7 +2308,7 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
             Span("Nothing selected" if keys is None else "", cls="count", data_count="1") if keys is None else "",
             Div(Input(name="name", value=single_name, placeholder="New name", aria_label="New name", autocomplete="off",
                       cls="mname"),
-                Button("Rename", type="submit", name="op", value="rename", cls="btn", data_needs="1"), cls="grp"),
+                Button("Rename", type="submit", name="op", value="rename", cls="btn", data_needs="1"), cls="grp ren"),
             Div(Input(name="dest", placeholder="Folder, e.g. Holidays/2024", list="allfolders", aria_label="Move to folder",
                       autocomplete="off"),
                 Button("Move", type="submit", name="op", value="move", cls="btn", data_needs="1+"), cls="grp"),
