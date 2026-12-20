@@ -20,6 +20,50 @@ Then open a new shell, or run `source $HOME/.local/bin/env`. There's no other in
 sudo apt install ffmpeg
 ```
 
+## Get the code
+
+Install `git` if it isn't already there (Raspberry Pi OS Lite doesn't include it):
+
+```bash
+sudo apt install git
+```
+
+Clone the repo into your home folder, then move into it:
+
+```bash
+git clone https://github.com/mrchenoz/msms.git ~/msms
+```
+
+```bash
+cd ~/msms
+```
+
+All the commands below run from this folder.
+
+## Update
+
+Pull the latest version:
+
+```bash
+cd ~/msms && git pull
+```
+
+Then, while still online, refresh uv's cache in case the dependencies changed:
+
+```bash
+uv run app.py --help
+```
+
+If it runs as a service (see "Raspberry Pi notes" below), restart it to load the new code:
+
+```bash
+systemctl --user restart msms
+```
+
+Your library is safe during an update. `git pull` only changes files in `~/msms`. Your media, notes and the `.media-notes/` index stay in the media folder. If the index format ever changes, delete that folder's `.media-notes/` and the next start rebuilds it.
+
+If `git pull` complains about local changes, you've edited a tracked file such as `app.py`. Run `git stash` to set your edits aside, `git pull`, then `git stash pop` to bring them back.
+
 ## Run
 
 ```bash
