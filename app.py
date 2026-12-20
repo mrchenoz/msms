@@ -33,7 +33,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 import frontmatter
 import yaml
@@ -471,6 +471,74 @@ def save_settings(cfg: Config, st: Settings):
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------- writing notes
+
+FM_RE = re.compile(r"\A---[ \t]*\r?\n(.*?\r?\n)?---[ \t]*(?:\r?\n|\Z)", re.S)
+TAG_OK = re.compile(r"[\w][\w/-]*")
+
+
+class WriteError(Exception):
+    """A write was refused; the message is shown to the user."""
+
+
+def atomic_write(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="")
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def edit_frontmatter(path: Path, change) -> bool:
+    """Apply change(meta) to a note's YAML frontmatter and save atomically.
+
+    The body after the frontmatter is kept byte for byte, and keys the change
+    doesn't touch keep their order. Comments inside the frontmatter are lost.
+    Returns False if nothing changed. Raises WriteError for unreadable YAML.
+    """
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    m = FM_RE.match(text)
+    if m:
+        try:
+            meta = yaml.safe_load(m.group(1) or "") or {}
+        except yaml.YAMLError:
+            raise WriteError(f"{path.name} has frontmatter that isn't valid YAML, so it wasn't changed.")
+        if not isinstance(meta, dict):
+            raise WriteError(f"{path.name} has frontmatter that isn't a list of keys, so it wasn't changed.")
+        body = text[m.end():]
+    else:
+        meta, body = {}, text
+    before = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+    change(meta)
+    after = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+    if after == before:
+        return False
+    fm = f"---\n{after}---\n" if meta else ""
+    atomic_write(path, fm + body)
+    return True
+
+
+def raw_list(value) -> list:
+    """A frontmatter value as a list, without normalising the entries."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        return [v for v in re.split(r"[,\s]+", value) if v]
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def clean_tag(tag: str) -> str:
+    t = re.sub(r"\s+", "-", str(tag).strip().lstrip("#").strip("/")).lower()
+    if not t or not TAG_OK.fullmatch(t) or t.replace("/", "").isdigit() or len(t) > 60:
+        raise WriteError("Tags use letters, numbers, - and _, with / for nesting (travel/nsw), "
+                         "and can't be only numbers.")
+    return t
+
+
 # ---------------------------------------------------------------- index
 
 SCHEMA = """
@@ -516,6 +584,7 @@ class Library:
         self.ffmpeg = shutil.which("ffmpeg")
         self._local = threading.local()
         self._scan_lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self.resolver = Resolver([])
         self.last_scan: dict = {}
         with self.conn() as c:
@@ -629,6 +698,45 @@ class Library:
                               total=len(wanted), seconds=round(time.monotonic() - t0, 2))
         return self.last_scan
 
+    def _info(self, source: str, rel: str) -> dict | None:
+        """What a scan would record for one file, or None if it's gone or isn't an item."""
+        path = self.cfg.sources[source].path / rel
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        kind = EXT_KIND.get(PurePosixPath(rel).suffix.lower())
+        if kind:
+            sig, sc = f"{st.st_size}:{st.st_mtime_ns}", None
+            cands = [(source, rel + ".md")] + ([("main", f"{SIDECAR_DIR}/{source}/{rel}.md")] if source != "main" else [])
+            for c_src, c_rel in cands:
+                try:
+                    sst = (self.cfg.sources[c_src].path / c_rel).stat()
+                except OSError:
+                    continue
+                sc, sig = (c_src, c_rel), sig + f"|{sst.st_size}:{sst.st_mtime_ns}"
+                break
+            return dict(kind=kind, path=path, st=st, sidecar=sc, sig=sig)
+        if rel.lower().endswith(".md"):
+            return dict(kind="page", path=path, st=st, sidecar=None, sig=f"{st.st_size}:{st.st_mtime_ns}")
+        return None
+
+    def refresh(self, keys: list[str]):
+        """Re-index just these items after the app wrote to them (no full walk)."""
+        with self._scan_lock:
+            c = self.conn()
+            with c:
+                for key in keys:
+                    source, rel = split_key(self.cfg, key)
+                    info = self._info(source, rel)
+                    row = c.execute("SELECT id FROM items WHERE source=? AND relpath=?", (source, rel)).fetchone()
+                    if info is None:
+                        if row:
+                            self._delete(c, row["id"])
+                    else:
+                        self._upsert(c, source, rel, info, row["id"] if row else None)
+            self._resolve_links()
+
     def _delete(self, c, item_id: int):
         for sql in ("DELETE FROM items WHERE id=?", "DELETE FROM tags WHERE item_id=?",
                     "DELETE FROM links WHERE src_id=?", "DELETE FROM items_fts WHERE rowid=?"):
@@ -689,6 +797,90 @@ class Library:
         with c:
             c.executemany("UPDATE links SET dst_id=? WHERE rowid=?", updates)
         self.resolver = res
+
+    # -- writes (tags and collections)
+
+    def note_target(self, row) -> tuple[Path, str]:
+        """(file to write, key to re-index) for an item's tags: the page itself or the media's sidecar."""
+        src = self.cfg.sources[row["source"]]
+        if row["kind"] in ("page", "collection"):
+            if not src.writable:
+                raise WriteError(f"The {src.name} source is read-only.")
+            return src.path / row["relpath"], row_key(row)
+        if row["sidecar_relpath"]:
+            sc_src, sc_rel = split_key(self.cfg, row["sidecar_relpath"])
+        elif src.writable:
+            sc_src, sc_rel = row["source"], row["relpath"] + ".md"
+        else:
+            sc_src, sc_rel = "main", f"{SIDECAR_DIR}/{row['source']}/{row['relpath']}.md"
+        return self.cfg.sources[sc_src].path / sc_rel, row_key(row)
+
+    def _must(self, key: str):
+        row = self.item(key)
+        if row is None or not safe_path(self.cfg, key):
+            raise WriteError("That item no longer exists. Try Rescan.")
+        return row
+
+    def set_tag(self, key: str, tag: str, add: bool):
+        row = self._must(key)
+        tag = clean_tag(tag)
+        path, refresh_key = self.note_target(row)
+
+        def change(meta):
+            tags = raw_list(meta.get("tags"))
+            keep = [t for t in tags if norm_tags([t]) != [tag]]
+            if add and len(keep) == len(tags):
+                meta["tags"] = tags + [tag]
+            elif not add and len(keep) != len(tags):
+                if keep:
+                    meta["tags"] = keep
+                else:
+                    meta.pop("tags", None)
+        with self._write_lock:
+            edit_frontmatter(path, change)
+            self.refresh([refresh_key])
+
+    def picked_in(self, col_row, key: str) -> bool:
+        meta = json.loads(col_row["meta_json"] or "{}")
+        own = row_key(col_row)
+        return any(self.resolver.resolve(str(e).strip().removeprefix("[[").removesuffix("]]"), own) == key
+                   for e in raw_list(meta.get("items")))
+
+    def set_in_collection(self, key: str, col_key: str, add: bool):
+        self._must(key)
+        col = self.item(col_key)
+        if col is None or col["kind"] != "collection":
+            raise WriteError("That collection no longer exists.")
+        if not self.cfg.sources[col["source"]].writable:
+            raise WriteError(f"The {col['source']} source is read-only.")
+        own = row_key(col)
+
+        def change(meta):
+            items = raw_list(meta.get("items"))
+            keep = [e for e in items if self.resolver.resolve(
+                str(e).strip().removeprefix("[[").removesuffix("]]"), own) != key]
+            if add and len(keep) == len(items):
+                meta["items"] = items + [key]
+            elif not add and len(keep) != len(items):
+                meta["items"] = keep
+        with self._write_lock:
+            edit_frontmatter(self.cfg.sources[col["source"]].path / col["relpath"], change)
+            self.refresh([own])
+
+    def create_collection(self, name: str) -> str:
+        name = re.sub(r"\s+", " ", str(name)).strip()[:80]
+        if not name:
+            raise WriteError("Give the new collection a name.")
+        base = slugify(name)
+        with self._write_lock:
+            n, rel = 1, f"collections/{base}.md"
+            while (self.cfg.root / rel).exists():
+                n += 1
+                rel = f"collections/{base}-{n}.md"
+            atomic_write(self.cfg.root / rel, "---\n" + yaml.safe_dump(
+                {"title": name, "type": "collection", "items": []}, sort_keys=False, allow_unicode=True) + "---\n")
+            self.refresh([rel])
+        return rel
 
     # -- queries
 
@@ -874,7 +1066,8 @@ CSS = """
 @media (prefers-color-scheme:dark){:root{--bg:#121214;--fg:#e8e8ea;--mut:#9a9aa2;--card:#1d1d21;--bd:#333;--acc:#6cb4ff;--bad:#ff7b6b}}
 *{box-sizing:border-box}body{margin:0;font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
 a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
-header{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;padding:.6rem 1rem;border-bottom:1px solid var(--bd);background:var(--card);position:sticky;top:0;z-index:5}
+header{padding:.6rem 0;border-bottom:1px solid var(--bd);background:var(--card);position:sticky;top:0;z-index:5}
+header .hwrap{max-width:1100px;margin:0 auto;padding:0 1rem;display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center}
 header .brand{font-weight:700;color:var(--fg)}header nav{display:flex;gap:.9rem;flex-wrap:wrap}
 .searchbtn{margin-left:auto;display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .7rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--mut);min-width:9rem;justify-content:space-between}
 .searchbtn:hover{text-decoration:none;border-color:var(--acc)}
@@ -925,6 +1118,14 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .rows .th img{width:100%;height:100%;object-fit:cover}.rows .th img.icon{width:60%;height:60%;object-fit:contain}
 .rows .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rows .meta{font-size:.8rem;color:var(--mut);white-space:nowrap}
 @media (max-width:620px){.rows .tg,.rows .num,.rows .head .c{display:none}.rows a,.rows .head{grid-template-columns:56px minmax(0,1fr)}}
+.panel{margin:.8rem 0;display:grid;gap:.5rem}.panel h2{margin:.2rem 0 0;font-size:1rem}
+.edit{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:0;margin:0;list-style:none}
+.edit li{display:inline-flex;align-items:center;border:1px solid var(--bd);border-radius:999px;background:var(--card);overflow:hidden}
+.edit li a{padding:.2rem .3rem .2rem .7rem}.edit li span.q{padding:.2rem .7rem .2rem .3rem;font-size:.75rem;color:var(--mut)}
+.edit li button{font:inherit;border:0;background:none;color:var(--mut);cursor:pointer;padding:.2rem .6rem .2rem .35rem;font-size:1rem;line-height:1}
+.edit li button:hover{color:var(--bad)}.edit li.solo a{padding-right:.7rem}
+.addform{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}.addform input,.addform select{font:inherit;padding:.3rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+.addform input{width:12rem}.err{color:var(--bad);margin:0}.ok{color:var(--mut);margin:0;font-size:.85rem}
 .mut,small{color:var(--mut)}.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem .15rem;margin:.2rem 0 .8rem;font-size:1.05rem;line-height:1.3}
 .crumbs a,.crumbs .cur{display:inline-flex;align-items:center;min-height:2.5rem;padding:.35rem .75rem;border-radius:8px;overflow-wrap:anywhere}
 .crumbs a{color:var(--acc);font-weight:500}.crumbs a:hover{background:var(--card);text-decoration:none;box-shadow:inset 0 0 0 1px var(--bd)}
@@ -1023,11 +1224,12 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
 
     def layout(title: str, *content, header_search: bool = True):
         return (Title(f"{title} · {cfg.title}"),
-                Header(A(cfg.title, href="/", cls="brand"),
+                Header(Div(A(cfg.title, href="/", cls="brand"),
                        Nav(A("Browse", href="/browse/"), A("Tags", href="/tags"), A("Collections", href="/collections"),
                            A("Settings", href="/settings")),
                        A("Search ", Kbd("/"), href="/search", cls="searchbtn", id="searchbtn",
-                         aria_label="Search everything (shortcut /)", aria_haspopup="dialog") if header_search else ""),
+                         aria_label="Search everything (shortcut /)", aria_haspopup="dialog") if header_search else "",
+                           cls="hwrap")),
                 Main(*content),
                 Dialog(Form(Input(type="search", name="q", id="pq", placeholder="Search titles, notes and paths",
                                   aria_label="Search everything", autocomplete="off", hx_get="/search",
@@ -1082,6 +1284,90 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
 
         return NotStr(MD.render(body, {"render_wikilink": render_wikilink}))
 
+    def cross_site(req) -> Response | None:
+        """Refuse writes posted from another website (a page elsewhere can't change your notes)."""
+        origin, host = req.headers.get("origin"), req.headers.get("host", "")
+        site = req.headers.get("sec-fetch-site")
+        if (origin and origin != "null" and urlparse(origin).netloc != host) or site not in (None, "same-origin", "none"):
+            return Response("Cross-site request refused", status_code=403, media_type="text/plain")
+        return None
+
+    def done(req, panel_fn, key: str, err: str = ""):
+        """HTMX gets the re-rendered panel; a plain form post goes back to the item."""
+        row = lib.item(key)
+        if req.headers.get("HX-Request") and row is not None:
+            return panel_fn(row, err=err)
+        if row is None:
+            return RedirectResponse("/", status_code=303)
+        return RedirectResponse(href_for(key, row["kind"]), status_code=303)
+
+    def tag_panel(row, err: str = ""):
+        key = row_key(row)
+        own = set(norm_tags(json.loads(row["meta_json"] or "{}").get("tags")))
+        have = lib.tags_of(row["id"])
+        chips = []
+        for t in have:
+            if t in own:
+                chips.append(Li(A(f"#{t}", href=tag_url(t)),
+                                Form(Input(type="hidden", name="key", value=key), Input(type="hidden", name="tag", value=t),
+                                     Button("×", type="submit", title=f"Remove #{t}", aria_label=f"Remove tag {t}"),
+                                     method="post", action="/api/tags/remove", hx_post="/api/tags/remove",
+                                     hx_target="#tagpanel", hx_swap="outerHTML")))
+            else:
+                chips.append(Li(A(f"#{t}", href=tag_url(t)), Span("in text", cls="q"),
+                                title="Written as #tag in the note text. Edit the note to remove it."))
+        known = [r[0] for r in lib.conn().execute("SELECT DISTINCT tag FROM tags ORDER BY tag")]
+        return Section(
+            H2("Tags"),
+            Ul(*chips, cls="edit") if chips else P("No tags yet.", cls="mut"),
+            Form(Input(type="hidden", name="key", value=key),
+                 Input(name="tag", id="newtag", placeholder="Add a tag", list="alltags", required=True,
+                       autocomplete="off", aria_label="New tag", maxlength=60),
+                 Button("Add tag", cls="btn", type="submit"),
+                 method="post", action="/api/tags/add", hx_post="/api/tags/add", hx_target="#tagpanel",
+                 hx_swap="outerHTML", cls="addform"),
+            Datalist(*[Option(value=t) for t in known if t not in have], id="alltags"),
+            P(err, cls="err", role="alert") if err else "",
+            id="tagpanel", cls="panel")
+
+    def collection_panel(row, err: str = ""):
+        key = row_key(row)
+        member, others = [], []
+        for c in lib.query(kinds=["collection"], order="i.title"):
+            if c["id"] == row["id"]:
+                continue
+            if any(r is not None and r["id"] == row["id"] for r, _ in lib.collection_members(c)):
+                member.append((c, lib.picked_in(c, key)))
+            elif cfg.sources[c["source"]].writable:
+                others.append(c)
+        chips = []
+        for c, picked in member:
+            ck = row_key(c)
+            if picked:
+                chips.append(Li(A(c["title"], href=href_for(ck, "collection")),
+                                Form(Input(type="hidden", name="key", value=key),
+                                     Input(type="hidden", name="collection", value=ck),
+                                     Button("×", type="submit", title=f"Remove from {c['title']}",
+                                            aria_label=f"Remove from collection {c['title']}"),
+                                     method="post", action="/api/collections/remove",
+                                     hx_post="/api/collections/remove", hx_target="#colpanel", hx_swap="outerHTML")))
+            else:
+                chips.append(Li(A(c["title"], href=href_for(ck, "collection")), Span("by its query", cls="q"),
+                                title="Included by the collection's query (tags or kind), not picked by hand."))
+        return Section(
+            H2("Collections"),
+            Ul(*chips, cls="edit") if chips else P("Not in any collection yet.", cls="mut"),
+            Form(Input(type="hidden", name="key", value=key),
+                 Select(Option("Add to collection…", value=""), *[Option(c["title"], value=row_key(c)) for c in others],
+                        name="collection", aria_label="Collection") if others else "",
+                 Input(name="new", placeholder="or a new collection" if others else "New collection name",
+                       autocomplete="off", aria_label="New collection name", maxlength=80),
+                 Button("Add", cls="btn", type="submit"),
+                 method="post", action="/api/collections/add", hx_post="/api/collections/add",
+                 hx_target="#colpanel", hx_swap="outerHTML", cls="addform"),
+            P(err, cls="err", role="alert") if err else "",
+            id="colpanel", cls="panel")
+
     def backlink_section(row):
         rows = lib.backlinks(row["id"])
         return Section(H2("Backlinks"), grid(rows)) if rows else ""
@@ -1135,8 +1421,39 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                                       cls="cloud") if tags else P("No tags yet.", cls="mut"),
                       H2("Collections"), grid(cols))
 
+    @app.route("/api/tags/{op}", methods=["POST"])
+    async def api_tags(req, op: str):
+        if (bad := cross_site(req)) or op not in ("add", "remove"):
+            return bad or not_found()
+        form = await req.form()
+        key, err = str(form.get("key", "")), ""
+        try:
+            await asyncio.to_thread(lib.set_tag, key, str(form.get("tag", "")), op == "add")
+        except WriteError as e:
+            err = str(e)
+        return done(req, tag_panel, key, err)
+
+    @app.route("/api/collections/{op}", methods=["POST"])
+    async def api_collections(req, op: str):
+        if (bad := cross_site(req)) or op not in ("add", "remove"):
+            return bad or not_found()
+        form = await req.form()
+        key, col, new = (str(form.get(k, "")).strip() for k in ("key", "collection", "new"))
+        err = ""
+        try:
+            if op == "add" and new:
+                col = await asyncio.to_thread(lib.create_collection, new)
+            if not col:
+                raise WriteError("Pick a collection or type a name for a new one.")
+            await asyncio.to_thread(lib.set_in_collection, key, col, op == "add")
+        except WriteError as e:
+            err = str(e)
+        return done(req, collection_panel, key, err)
+
     @app.route("/rescan", methods=["POST"])
     def rescan(req):
+        if bad := cross_site(req):
+            return bad
         s = lib.scan()
         msg = ("A scan is already running." if s.get("busy") else
                f"{s['total']} items · {s['added']} added, {s['updated']} updated, {s['removed']} removed in {s['seconds']}s")
@@ -1345,6 +1662,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
 
     @app.route("/settings/filter", methods=["POST"])
     async def save_filter(req):
+        if bad := cross_site(req):
+            return bad
         form = await req.form()
         data = {k: form.get(k) for k in ("id", "name", "text", "tags", "min_mb", "max_mb", "days", "sort")}
         data["kinds"] = form.getlist("kinds")
@@ -1370,6 +1689,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
 
     @app.route("/settings/filter/delete", methods=["POST"])
     async def delete_filter(req):
+        if bad := cross_site(req):
+            return bad
         fid = (await req.form()).get("id", "")
         with settings_lock:
             st = load_settings(cfg)
@@ -1379,6 +1700,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
 
     @app.route("/settings/defaults", methods=["POST"])
     async def save_defaults(req):
+        if bad := cross_site(req):
+            return bad
         form = await req.form()
         with settings_lock:
             st = load_settings(cfg)
@@ -1442,7 +1765,6 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             facts.insert(0, f"date {meta['date']}")
         if meta.get("rating"):
             facts.insert(1, "★" * min(int(meta["rating"]), 5) if str(meta["rating"]).isdigit() else str(meta["rating"]))
-        cols = lib.collections_containing(row["id"])
         return layout(row["title"],
                       crumbs(row["source"], row["relpath"], last_is_file=True),
                       Div(A("← prev", href=href_for(row_key(prev), prev["kind"]) + suffix, rel="prev") if prev else Span(),
@@ -1452,12 +1774,9 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                       H1(row["title"]),
                       Div(Span(" · ".join(facts), cls="mut"), A("Download", href=src + "?dl=1"),
                           A("Open in VLC", href="vlc://" + absurl) if row["kind"] != "image" else "", cls="row"),
-                      tag_list(lib.tags_of(row["id"])),
-                      Div(render_md(row["body"], key), cls="note") if (row["body"] or "").strip() else
-                      P("No note yet. Add one as ", Span(f"{row['relpath'].rsplit('/', 1)[-1]}.md", style="font-family:monospace"),
-                        " beside the file.", cls="mut"),
-                      backlink_section(row),
-                      Section(H2("In collections"), grid(cols)) if cols else "")
+                      tag_panel(row), collection_panel(row),
+                      Div(render_md(row["body"], key), cls="note") if (row["body"] or "").strip() else "",
+                      backlink_section(row))
 
     @get("/page/{path:path}")
     def page(path: str):
@@ -1466,7 +1785,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             return not_found()
         return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True),
                       H1(row["title"]) if not re.match(r"\s*#\s", row["body"] or "") else "",
-                      tag_list(lib.tags_of(row["id"])),
+                      tag_panel(row), collection_panel(row),
                       Div(render_md(row["body"] or "", path), cls="note"),
                       backlink_section(row))
 
@@ -1505,7 +1824,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                          Div(f"Missing: {label}", cls="cap"), cls="card broken", title="Unresolved item"))
                  for r, label in members]
         return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True), H1(row["title"]),
-                      tag_list(lib.tags_of(row["id"])),
+                      tag_panel(row),
                       Div(render_md(row["body"], path), cls="note") if (row["body"] or "").strip() else "",
                       H2(f"{sum(r is not None for r, _ in members)} items"),
                       Ul(*cards, cls="grid") if cards else P("Empty collection.", cls="mut"),

@@ -217,6 +217,9 @@ UI requirements:
 
 ### v1: edit in the browser
 
+> [!note] Progress
+> Done so far: add and remove tags on any item or page (creating the sidecar on first save), add and remove hand-picked collection items, create a collection, tag autocomplete, atomic writes, body text preserved exactly. Writes refuse cross-site posts (Origin and Sec-Fetch-Site checks). Still to do: editing title and note body, creating, renaming and deleting pages, multi-select "Add to collection" in the grid.
+
 - Edit title, tags and note body for any item. Creates the sidecar file on first save.
 - Create, rename and delete pages.
 - Create collections; "Add to collection" from an item or from a multi-select in the grid.

@@ -150,6 +150,25 @@ follow_symlinks: false
 
 Notes for files in an extra source go in the main folder at `_sidecars/<source>/<path>.md`, for example `_sidecars/movies/film.mkv.md`.
 
+## Tags and collections from the browser
+
+Every video, photo, audio file and note page has **Tags** and **Collections** panels under the title.
+
+- **Add a tag:** type it and press Enter. Suggestions come from tags you already use. Spaces become `-` and capitals become lower case, so "Road Trip" becomes `#road-trip`. Use `/` for nesting: `travel/nsw`.
+- **Remove a tag:** click its **×**. Tags written as `#tag` inside the note text show "in text" and have no ×; edit the note to remove those.
+- **Add to a collection:** pick one from the list, or type a name to create a new collection in `collections/`.
+- **Remove from a collection:** click **×**. Items a collection includes through its `query` (tags or kind) show "by its query" instead; change the collection's query or the item's tags to remove those.
+
+Where the changes go:
+
+- A media file's tags go in its sidecar note, `photo.jpg.md` beside it, created on first use. For a read-only extra source they go to `_sidecars/<source>/` in the main folder.
+- A page's tags go in the page's own frontmatter.
+- A collection's hand-picked list is its `items:` frontmatter.
+
+Every write goes to a temporary file first and is then renamed into place, so a crash can't leave a half-written note. The note text after the frontmatter is kept exactly as it was. The frontmatter itself is rewritten tidily, so its keys stay in order, but any YAML comments inside it are lost, and short lists like `[a, b]` become one item per line. A note with frontmatter that isn't valid YAML is never changed; you'll see an error instead.
+
+Changes can only be made from the app's own pages. A web page on another site can't post changes to your notes.
+
 ## Sort and filter folders
 
 Each folder page has a **Filter by name** box and a **sort** menu at the top, above the files.

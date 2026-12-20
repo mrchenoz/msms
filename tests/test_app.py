@@ -179,7 +179,8 @@ def test_collection_query_only_and_broken_items(lib_root):
     assert app_mod.row_key(members[1][0]) == "photos/sunset.jpg"
     imgs = {app_mod.row_key(r) for r, _ in members[1:]}
     assert imgs == {"photos/sunset.jpg", "photos/blue-mountains.png", "photos/uluru.webp"}
-    assert "In collections" in TestClient(app_mod.create_app(lib_root)).get("/item/photos/uluru.webp").text
+    html = TestClient(app_mod.create_app(lib_root)).get("/item/photos/uluru.webp").text
+    assert 'id="colpanel"' in html and "by its query" in html
 
 
 # ---------------------------------------------------------------- search
@@ -465,3 +466,135 @@ def test_breadcrumb_sits_above_folders_and_files(lib_root):
     assert 'href="/browse/"' in html[nav:nav + 600] and "↑ Up" in html[nav:nav + 600]
     assert re.search(r'<span[^>]*aria-current="page"[^>]*>photos</span>', html)  # current folder isn't a link
     assert "↑ Up" not in TestClient(app_mod.create_app(lib_root)).get("/browse/").text  # nothing above the root
+
+
+
+# ---------------------------------------------------------------- editing tags and collections
+
+def test_edit_frontmatter_keeps_body_and_other_keys(tmp_path):
+    p = tmp_path / "n.md"
+    body = "Body line one.\n\n  indented [[link]] #inline\n\n---\nnot frontmatter\n"
+    p.write_text("---\ntitle: Keep me\nrating: 4\ntags: [a]\ncustom: {x: 1}\n---\n" + body)
+    assert app_mod.edit_frontmatter(p, lambda m: m.__setitem__("tags", ["a", "b"]))
+    text = p.read_text()
+    assert text.endswith("---\n" + body)
+    assert text.index("title:") < text.index("rating:") < text.index("tags:") < text.index("custom:")
+    assert not app_mod.edit_frontmatter(p, lambda m: None)                     # no change, no write
+    q = tmp_path / "plain.md"
+    q.write_text("# Just text\n")
+    app_mod.edit_frontmatter(q, lambda m: m.__setitem__("tags", ["x"]))
+    assert q.read_text() == "---\ntags:\n- x\n---\n# Just text\n"
+    bad = tmp_path / "bad.md"
+    bad.write_text("---\ntags: [unclosed\n---\nbody\n")
+    with pytest.raises(app_mod.WriteError):
+        app_mod.edit_frontmatter(bad, lambda m: m.__setitem__("tags", ["x"]))
+    assert bad.read_text() == "---\ntags: [unclosed\n---\nbody\n"             # untouched
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_clean_tag():
+    assert app_mod.clean_tag("  #Road Trip ") == "road-trip"
+    assert app_mod.clean_tag("travel/NSW/") == "travel/nsw"
+    for bad in ["", "#", "2026", "a b<c", "x" * 61]:
+        with pytest.raises(app_mod.WriteError):
+            app_mod.clean_tag(bad)
+
+
+def test_add_and_remove_tag_on_media_creates_sidecar(client, lib_root):
+    assert not (lib_root / "photos" / "uluru.webp.md").exists()
+    r = client.post("/api/tags/add", data={"key": "photos/uluru.webp", "tag": "Red Centre"},
+                    headers={"HX-Request": "true"})
+    assert 'id="tagpanel"' in r.text and "#red-centre" in r.text and "<html" not in r.text
+    assert "tags:\n- red-centre\n" in (lib_root / "photos" / "uluru.webp.md").read_text()
+    assert "Uluru" in client.get("/tag/red-centre").text or "uluru" in client.get("/tag/red-centre").text
+    client.post("/api/tags/add", data={"key": "photos/uluru.webp", "tag": "red-centre"})  # duplicate ignored
+    assert (lib_root / "photos" / "uluru.webp.md").read_text().count("red-centre") == 1
+    r = client.post("/api/tags/remove", data={"key": "photos/uluru.webp", "tag": "red-centre"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/item/photos/uluru.webp"
+    assert "red-centre" not in (lib_root / "photos" / "uluru.webp.md").read_text()
+    assert "uluru" not in client.get("/tag/red-centre").text
+
+
+def test_tag_edit_keeps_existing_sidecar_text(client, lib_root):
+    sc = lib_root / "clips" / "bondi-beach.mp4.md"
+    body_before = sc.read_text().split("---\n", 2)[2]
+    client.post("/api/tags/add", data={"key": "clips/bondi-beach.mp4", "tag": "surf"})
+    text = sc.read_text()
+    assert text.split("---\n", 2)[2] == body_before and "rating: 4" in text and "- surf" in text
+    html = client.get("/item/clips/bondi-beach.mp4").text
+    assert "Remove tag surf" in html
+
+
+def test_inline_tags_are_not_removable(client):
+    html = client.get("/item/photos/sunset.jpg").text   # #golden-hour is written in the note text
+    assert "Remove tag golden-hour" not in html and "in text" in html and "Remove tag family" in html
+
+
+def test_bad_tag_shows_error(client):
+    r = client.post("/api/tags/add", data={"key": "photos/uluru.webp", "tag": "1234"}, headers={"HX-Request": "true"})
+    assert 'class="err"' in r.text
+
+
+def test_tag_a_page(client, lib_root):
+    client.post("/api/tags/add", data={"key": "notes/packing-list.md", "tag": "checklist"})
+    text = (lib_root / "notes" / "packing-list.md").read_text()
+    assert text.startswith("---\ntags:\n- checklist\n---\n# Packing list\n")
+    assert "#checklist" in client.get("/page/notes/packing-list.md").text
+
+
+def test_add_to_existing_and_new_collection(client, lib_root):
+    col = lib_root / "collections" / "best-of-2026.md"
+    client.post("/api/collections/add", data={"key": "photos/uluru.webp", "collection": "collections/best-of-2026.md"})
+    assert "- photos/uluru.webp" in col.read_text() and "Hand-picked photos first" in col.read_text()
+    lib = client.app.state.lib
+    members = [app_mod.row_key(r) for r, _ in lib.collection_members(lib.item("collections/best-of-2026.md")) if r]
+    assert members[:3] == ["photos/sunset.jpg", "photos/blue-mountains.png", "photos/uluru.webp"]
+    client.post("/api/collections/remove", data={"key": "photos/uluru.webp", "collection": "collections/best-of-2026.md"})
+    assert "uluru" not in col.read_text()
+    # removing a hand-picked item written in short form also works
+    client.post("/api/collections/remove", data={"key": "photos/sunset.jpg", "collection": "collections/best-of-2026.md"})
+    assert "sunset" not in col.read_text()
+    r = client.post("/api/collections/add", data={"key": "clips/fractal.webm", "new": "Road Trip 2027"},
+                    headers={"HX-Request": "true"})
+    assert "Road Trip 2027" in r.text
+    new = lib_root / "collections" / "road-trip-2027.md"
+    assert "type: collection" in new.read_text() and "- clips/fractal.webm" in new.read_text()
+    assert "Fractal" in client.get("/collection/collections/road-trip-2027.md").text or \
+        "fractal" in client.get("/collection/collections/road-trip-2027.md").text
+    client.post("/api/collections/add", data={"key": "clips/fractal.webm", "new": "Road Trip 2027"})
+    assert (lib_root / "collections" / "road-trip-2027-2.md").exists()          # never overwrites
+
+
+def test_query_members_cannot_be_removed_by_hand(client):
+    html = client.get("/item/clips/bondi-beach.mp4").text   # in Best of 2026 by its family+video query
+    assert "by its query" in html and "Remove from collection Best of 2026" not in html
+
+
+def test_read_only_source_tags_go_to_main_sidecars(lib_root, tmp_path):
+    movies = tmp_path / "movies"
+    movies.mkdir()
+    shutil.copy(lib_root / "clips" / "fractal.webm", movies / "film.webm")
+    (lib_root / ".media-notes").mkdir(exist_ok=True)
+    (lib_root / ".media-notes" / "config.yaml").write_text(f"sources:\n  - name: movies\n    path: {movies}\n")
+    c = TestClient(app_mod.create_app(lib_root))
+    c.post("/api/tags/add", data={"key": "movies:film.webm", "tag": "cinema"})
+    assert "cinema" in (lib_root / "_sidecars" / "movies" / "film.webm.md").read_text()
+    assert not (movies / "film.webm.md").exists()
+    assert c.app.state.lib.tags_of(c.app.state.lib.item("movies:film.webm")["id"]) == ["cinema"]
+
+
+def test_writes_refuse_other_websites(client, lib_root):
+    for url, data in [("/api/tags/add", {"key": "photos/uluru.webp", "tag": "x"}),
+                      ("/api/collections/add", {"key": "photos/uluru.webp", "new": "Evil"}),
+                      ("/settings/filter", {"name": "Evil"}), ("/rescan", {})]:
+        assert client.post(url, data=data, headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.post(url, data=data, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert not (lib_root / "photos" / "uluru.webp.md").exists()
+    ok = client.post("/api/tags/add", data={"key": "photos/uluru.webp", "tag": "fine"},
+                     headers={"Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"})
+    assert ok.status_code in (200, 303) and (lib_root / "photos" / "uluru.webp.md").exists()
+
+
+def test_write_to_missing_item_is_refused(client):
+    r = client.post("/api/tags/add", data={"key": "../../etc/passwd", "tag": "x"}, follow_redirects=False)
+    assert r.status_code == 303
