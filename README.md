@@ -200,8 +200,9 @@ Manage mode isn't offered for read-only extra sources, and the top folder and th
 Each folder page has a **Filter by name** box and a **sort** menu at the top, above the files.
 
 - **Filter by name** narrows the folders and files as you type. Every word must appear; put `-` in front of a word to exclude it (`beach -manly`).
-- **Sort** by name, modified date, size or tags, either way round. Names sort naturally, so `IMG_2` comes before `IMG_10`. Files with no tags always go last when sorting by tags.
-- In **List** view, click a column heading (Name, Tags, Size, Modified) to sort by it, and click again to reverse.
+- **Sort** by name, type, modified date, size or tags, either way round. Names sort naturally, so `IMG_2` comes before `IMG_10`. Files with no tags always go last when sorting by tags.
+- **Type** shows Video, Picture, Audio, Doc (a Markdown note) or Collection, with the file format beside it (MP4, MKV, JPG …). Sorting by type groups them, then by format.
+- In **List** view, click a column heading (Name, Type, Tags, Size, Modified) to sort by it, and click again to reverse.
 - Your List or Grid choice and your sort are remembered in this browser as you move between folders.
 
 ### Saved filters

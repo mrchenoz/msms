@@ -753,3 +753,15 @@ def test_single_item_rename_redirects_to_new_page(client):
                     follow_redirects=False)
     assert r.headers["location"].startswith("/item/photos/Uluru%20at%20dusk.webp")
     assert "Renamed." in client.get(r.headers["location"]).text
+
+
+def test_list_view_type_column(client):
+    html = client.get("/browse/clips").text
+    assert ">Type<" in html and re.search(r'class="ty"[^>]*>Video<small> MP4</small>', html)
+    assert re.search(r'>Video<small> MKV</small>', html)
+    rows = [fake("b.mp4", kind="video"), fake("a.md", kind="page"), fake("c.jpg"), fake("a.jpg")]
+    assert names(app_mod.sort_rows(rows, "type-asc")) == ["a.md", "a.jpg", "c.jpg", "b.mp4"]  # Doc, Picture, Video
+    assert names(app_mod.sort_rows(rows, "type-desc"))[0] == "b.mp4"
+    html = client.get("/browse/", params={"q": "", "sort": "type-asc"}).text
+    assert '<option value="type-asc" selected>' in html
+    assert ">Picture<" in client.get("/search").text  # friendly names on the search page too

@@ -314,8 +314,16 @@ class Resolver:
 # ---------------------------------------------------------------- sorting, filters, settings
 
 SORTS = {"name-asc": "Name A→Z", "name-desc": "Name Z→A", "date-desc": "Newest first", "date-asc": "Oldest first",
-         "size-desc": "Largest first", "size-asc": "Smallest first", "tags-asc": "Tags A→Z", "tags-desc": "Tags Z→A"}
-FIRST_DIR = {"name": "asc", "tags": "asc", "size": "desc", "date": "desc"}  # first click on a column
+         "size-desc": "Largest first", "size-asc": "Smallest first", "type-asc": "Type A→Z", "type-desc": "Type Z→A",
+         "tags-asc": "Tags A→Z", "tags-desc": "Tags Z→A"}
+FIRST_DIR = {"name": "asc", "type": "asc", "tags": "asc", "size": "desc", "date": "desc"}  # first click on a column
+TYPE_LABEL = {"video": "Video", "image": "Picture", "audio": "Audio", "page": "Doc", "collection": "Collection"}
+
+
+def file_format(row) -> str:
+    """MP4, JPG, MD …: the extension in capitals."""
+    ext = PurePosixPath(row["relpath"]).suffix.lstrip(".")
+    return ext.upper() if ext else ""
 MAX_ROWS = 2000
 
 
@@ -339,6 +347,8 @@ def sort_rows(rows: list, sort: str) -> list:
         tagged = [r for r in rows if r["tags"]]
         tagged.sort(key=lambda r: natural_key(" ".join(r["tags"])), reverse=rev)
         return tagged + [r for r in rows if not r["tags"]]
+    if field == "type":  # by type, then format, then name
+        return sorted(rows, key=lambda r: (TYPE_LABEL.get(r["kind"], r["kind"]), file_format(r)), reverse=rev)
     col = "size" if field == "size" else "mtime"
     return sorted(rows, key=lambda r: r[col] or 0, reverse=rev)
 
@@ -411,7 +421,7 @@ class SavedFilter:
         if self.text:
             parts.append(f'name has "{self.text}"')
         if self.kinds:
-            parts.append(" or ".join(self.kinds))
+            parts.append(" or ".join(TYPE_LABEL.get(k, k) for k in self.kinds))
         if self.tags:
             parts.append("tags " + ", ".join("#" + t for t in self.tags))
         if self.min_mb is not None:
@@ -1396,9 +1406,9 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .files.grid{grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.6rem}
 .rows{list-style:none;padding:0;margin:0;border:1px solid var(--bd);border-radius:8px;overflow:hidden;background:var(--card)}
 .rows li+li{border-top:1px solid var(--bd)}
-.rows a,.rows .head{display:grid;grid-template-columns:56px minmax(0,1fr) minmax(0,11rem) 5.5rem 6.5rem;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
+.rows a,.rows .head{display:grid;grid-template-columns:56px minmax(0,1fr) 7.5rem minmax(0,10rem) 5.5rem 6.5rem;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
 .rows .head{padding-top:.4rem;padding-bottom:.4rem;background:var(--bg);font-size:.85rem}.rows .head a{display:inline;padding:0;border:0;color:var(--acc)}
-.rows .head .on{font-weight:600}.rows .num{text-align:right}.rows .tg{font-size:.8rem;color:var(--acc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rows .head .on{font-weight:600}.rows .num{text-align:right}.rows .ty{font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.rows .ty small{font-size:.72rem;letter-spacing:.02em}.rows .tg{font-size:.8rem;color:var(--acc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rows .sub{display:block;font-size:.75rem;color:var(--mut);overflow:hidden;text-overflow:ellipsis}
 .tools{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.2rem 0 .6rem}.tools input[type=search]{flex:1 1 14rem;width:auto}
 .bar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;justify-content:space-between;margin-bottom:.4rem}
@@ -1411,7 +1421,7 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .rows .th{width:56px;aspect-ratio:16/10;background:var(--bg);border-radius:4px;overflow:hidden;display:flex;align-items:center;justify-content:center}
 .rows .th img{width:100%;height:100%;object-fit:cover}.rows .th img.icon{width:60%;height:60%;object-fit:contain}
 .rows .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rows .meta{font-size:.8rem;color:var(--mut);white-space:nowrap}
-@media (max-width:620px){.rows .tg,.rows .num,.rows .head .c{display:none}.rows a,.rows .head{grid-template-columns:56px minmax(0,1fr)}}
+@media (max-width:620px){.rows .tg,.rows .ty,.rows .num,.rows .head .c{display:none}.rows a,.rows .head{grid-template-columns:56px minmax(0,1fr)}}
 .panel{margin:.8rem 0;display:grid;gap:.5rem}.panel h2{margin:.2rem 0 0;font-size:1rem}
 .edit{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:0;margin:0;list-style:none}
 .edit li{display:inline-flex;align-items:center;border:1px solid var(--bd);border-radius:999px;background:var(--card);overflow:hidden}
@@ -1884,6 +1894,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         return Li(pick("sel", key, name) if picking else "",
                   A(Div(thumb(row), cls="th"),
                     Span(row["title"], Small(" · ".join(sub), cls="sub") if sub else "", cls="name"),
+                    Span(TYPE_LABEL.get(row["kind"], row["kind"]), Small(" " + file_format(row)) if file_format(row) else "",
+                         cls="ty", title=f"{TYPE_LABEL.get(row['kind'], row['kind'])}, {file_format(row) or 'no'} file"),
                     Span(" ".join("#" + t for t in row["tags"]), cls="tg"),
                     Span(human_size(row["size"] or 0) if row["kind"] in MEDIA_KINDS else "", cls="num meta"),
                     Span(time.strftime("%Y-%m-%d", time.localtime(row["mtime"] or 0)), cls="num meta"),
@@ -2023,7 +2035,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         if view == "grid":
             files = Ul(*[card(r) for r in rows], cls="grid files")
         else:
-            head = Li(Div(Span(), head_link("name", "Name"), head_link("tags", "Tags", "c"),
+            head = Li(Div(Span(), head_link("name", "Name"), head_link("type", "Type", "c"), head_link("tags", "Tags", "c"),
                           head_link("size", "Size", "c num"), head_link("date", "Modified", "c num"), cls="head"))
             if managing:
                 head = Li(Label(Input(type="checkbox", id="pickall", aria_label="Select all"), cls="pickbox",
@@ -2067,8 +2079,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             Input(type="hidden", name="id", value=f.id),
             Label("Name", Input(name="name", value=f.name, required=True, maxlength=60, placeholder="e.g. Big videos")),
             Label("Name contains", Input(name="text", value=f.text, placeholder="words to match; -word to exclude")),
-            Fieldset(Legend("Kinds (none ticked means any)"),
-                     *[Label(Input(type="checkbox", name="kinds", value=k, checked=k in f.kinds), k, cls="inline")
+            Fieldset(Legend("Types (none ticked means any)"),
+                     *[Label(Input(type="checkbox", name="kinds", value=k, checked=k in f.kinds), TYPE_LABEL[k], cls="inline")
                        for k in ALL_KINDS]),
             Label("Tags (all must match; nested tags count)",
                   Input(name="tags", value=", ".join(f.tags), list="taglist", placeholder="family, travel/nsw")),
@@ -2320,7 +2332,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             Input(type="search", name="q", id="q", value=q, placeholder="Search", aria_label="Search", autofocus=True,
                   hx_get="/search", hx_trigger="input changed delay:300ms, search", hx_target="#results",
                   hx_swap="outerHTML", hx_include="closest form", hx_push_url="true"),
-            Select(Option("any kind", value=""), *[Option(k, value=k, selected=(k == kind)) for k in ALL_KINDS],
+            Select(Option("Any type", value=""), *[Option(TYPE_LABEL[k], value=k, selected=(k == kind)) for k in ALL_KINDS],
                    name="kind", aria_label="Kind", hx_get="/search", hx_target="#results", hx_swap="outerHTML",
                    hx_include="closest form", hx_push_url="true"),
             Select(Option("any tag", value=""), *[Option(t, value=t, selected=(t == tag)) for t in all_tags],
