@@ -37,7 +37,7 @@ from urllib.parse import quote, urlencode
 
 import frontmatter
 import yaml
-from fasthtml.common import (A, Button, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
+from fasthtml.common import (A, Button, Datalist, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
                              Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
                              Span, Style, Title, Ul, FastHTML)
 from markdown_it import MarkdownIt
@@ -308,6 +308,167 @@ class Resolver:
 
     def get(self, key: str | None) -> Entry | None:
         return self.by_key.get(key) if key else None
+
+
+# ---------------------------------------------------------------- sorting, filters, settings
+
+SORTS = {"name-asc": "Name A→Z", "name-desc": "Name Z→A", "date-desc": "Newest first", "date-asc": "Oldest first",
+         "size-desc": "Largest first", "size-asc": "Smallest first", "tags-asc": "Tags A→Z", "tags-desc": "Tags Z→A"}
+FIRST_DIR = {"name": "asc", "tags": "asc", "size": "desc", "date": "desc"}  # first click on a column
+MAX_ROWS = 2000
+
+
+def natural_key(s: str) -> list:
+    """Sort key where IMG_2 comes before IMG_10."""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s.lower())]
+
+
+def basename(row) -> str:
+    return row["relpath"].rsplit("/", 1)[-1]
+
+
+def sort_rows(rows: list, sort: str) -> list:
+    """Sort rows (dicts with a `tags` list). Ties fall back to name; untagged rows always go last for tags."""
+    field, _, direction = (sort if sort in SORTS else "name-asc").partition("-")
+    rev = direction == "desc"
+    rows = sorted(rows, key=lambda r: natural_key(basename(r)))
+    if field == "name":
+        return rows[::-1] if rev else rows
+    if field == "tags":
+        tagged = [r for r in rows if r["tags"]]
+        tagged.sort(key=lambda r: natural_key(" ".join(r["tags"])), reverse=rev)
+        return tagged + [r for r in rows if not r["tags"]]
+    col = "size" if field == "size" else "mtime"
+    return sorted(rows, key=lambda r: r[col] or 0, reverse=rev)
+
+
+def text_matches(text: str, *fields: str) -> bool:
+    """All words must appear (case-insensitive); a word starting with - must not."""
+    hay = " ".join(f or "" for f in fields).lower()
+    for w in text.lower().split():
+        if w.startswith("-") and len(w) > 1:
+            if w[1:] in hay:
+                return False
+        elif w not in hay:
+            return False
+    return True
+
+
+@dataclass
+class SavedFilter:
+    id: str
+    name: str
+    text: str = ""
+    kinds: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+    min_mb: float | None = None
+    max_mb: float | None = None
+    days: int | None = None
+    recursive: bool = False
+    sort: str = ""
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SavedFilter | None":
+        if not isinstance(d, dict) or not str(d.get("name", "")).strip():
+            return None
+
+        def num(v, cast=float):
+            try:
+                return cast(v) if v not in (None, "") and cast(v) >= 0 else None
+            except (TypeError, ValueError):
+                return None
+        kinds = d.get("kinds") or []
+        return cls(id=slugify(str(d.get("id") or d["name"])), name=str(d["name"]).strip()[:60],
+                   text=str(d.get("text") or "").strip()[:200],
+                   kinds=[k for k in (kinds if isinstance(kinds, list) else [kinds]) if k in ALL_KINDS],
+                   tags=norm_tags(d.get("tags")), min_mb=num(d.get("min_mb")), max_mb=num(d.get("max_mb")),
+                   days=num(d.get("days"), int), recursive=bool(d.get("recursive")),
+                   sort=d.get("sort") if d.get("sort") in SORTS else "")
+
+    def to_dict(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if v not in (None, "", [], False)}
+
+    def matches(self, row, now: float | None = None) -> bool:
+        if self.text and not text_matches(self.text, basename(row), row["title"]):
+            return False
+        if self.kinds and row["kind"] not in self.kinds:
+            return False
+        for t in self.tags:
+            if not any(rt == t or rt.startswith(t + "/") for rt in row["tags"]):
+                return False
+        size_mb = (row["size"] or 0) / 1_000_000
+        if self.min_mb is not None and size_mb < self.min_mb:
+            return False
+        if self.max_mb is not None and size_mb > self.max_mb:
+            return False
+        if self.days is not None and (row["mtime"] or 0) < (now or time.time()) - self.days * 86400:
+            return False
+        return True
+
+    def summary(self) -> str:
+        parts = []
+        if self.text:
+            parts.append(f'name has "{self.text}"')
+        if self.kinds:
+            parts.append(" or ".join(self.kinds))
+        if self.tags:
+            parts.append("tags " + ", ".join("#" + t for t in self.tags))
+        if self.min_mb is not None:
+            parts.append(f"≥ {self.min_mb:g} MB")
+        if self.max_mb is not None:
+            parts.append(f"≤ {self.max_mb:g} MB")
+        if self.days is not None:
+            parts.append(f"modified in the last {self.days} days")
+        if self.recursive:
+            parts.append("includes subfolders")
+        if self.sort:
+            parts.append(SORTS[self.sort])
+        return " · ".join(parts) or "everything"
+
+
+def slugify(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40] or "filter"
+
+
+@dataclass
+class Settings:
+    default_view: str = "list"
+    default_sort: str = "name-asc"
+    filters: list[SavedFilter] = field(default_factory=list)
+
+    def filter(self, fid: str) -> SavedFilter | None:
+        return next((f for f in self.filters if f.id == fid), None)
+
+
+SETTINGS_HEADER = "# Written by the media-notes Settings page. Safe to edit by hand while the app is stopped.\n"
+
+
+def load_settings(cfg: Config) -> Settings:
+    path = cfg.data_dir / "settings.yaml"
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    st = Settings(default_view=raw.get("default_view") if raw.get("default_view") in ("list", "grid") else "list",
+                  default_sort=raw.get("default_sort") if raw.get("default_sort") in SORTS else "name-asc")
+    seen = set()
+    for d in raw.get("filters") or []:
+        f = SavedFilter.from_dict(d)
+        if f and f.id not in seen:
+            seen.add(f.id)
+            st.filters.append(f)
+    return st
+
+
+def save_settings(cfg: Config, st: Settings):
+    """Atomic write: temp file in the same folder, then rename."""
+    data = {"default_view": st.default_view, "default_sort": st.default_sort,
+            "filters": [f.to_dict() for f in st.filters]}
+    path = cfg.data_dir / "settings.yaml"
+    tmp = path.with_name(f".settings.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(SETTINGS_HEADER + yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- index
@@ -736,11 +897,22 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .files.grid{grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.6rem}
 .rows{list-style:none;padding:0;margin:0;border:1px solid var(--bd);border-radius:8px;overflow:hidden;background:var(--card)}
 .rows li+li{border-top:1px solid var(--bd)}
-.rows a{display:grid;grid-template-columns:56px 1fr auto;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
+.rows a,.rows .head{display:grid;grid-template-columns:56px minmax(0,1fr) minmax(0,11rem) 5.5rem 6.5rem;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
+.rows .head{padding-top:.4rem;padding-bottom:.4rem;background:var(--bg);font-size:.85rem}.rows .head a{display:inline;padding:0;border:0;color:var(--acc)}
+.rows .head .on{font-weight:600}.rows .num{text-align:right}.rows .tg{font-size:.8rem;color:var(--acc);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rows .sub{display:block;font-size:.75rem;color:var(--mut);overflow:hidden;text-overflow:ellipsis}
+.tools{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.2rem 0 .6rem}.tools input[type=search]{flex:1 1 14rem;width:auto}
+.bar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;justify-content:space-between;margin-bottom:.4rem}
+.chips{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center}.chip{padding:.1rem .65rem;border:1px solid var(--bd);border-radius:999px;background:var(--card);color:var(--fg);font-size:.85rem}
+.chip.on{background:var(--acc);color:var(--bg);border-color:var(--acc)}.chip:hover{text-decoration:none;border-color:var(--acc)}
+.form{display:grid;gap:.7rem;max-width:40rem}.form label{display:grid;gap:.2rem}.form input:not([type=checkbox]),.form select{font:inherit;padding:.35rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--bg);color:var(--fg)}
+.form fieldset{border:1px solid var(--bd);border-radius:6px;display:flex;flex-wrap:wrap;gap:.3rem 1rem}.form .inline{display:flex;gap:.4rem;align-items:center}
+.form .pair{display:grid;grid-template-columns:1fr 1fr;gap:.7rem}.saved{list-style:none;padding:0}.saved li{display:flex;flex-wrap:wrap;gap:.3rem 1rem;align-items:baseline;padding:.5rem 0;border-bottom:1px solid var(--bd)}
+.saved form{display:inline}.linkbtn{font:inherit;background:none;border:0;color:var(--bad);cursor:pointer;padding:0}
 .rows .th{width:56px;aspect-ratio:16/10;background:var(--bg);border-radius:4px;overflow:hidden;display:flex;align-items:center;justify-content:center}
 .rows .th img{width:100%;height:100%;object-fit:cover}.rows .th img.icon{width:60%;height:60%;object-fit:contain}
 .rows .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rows .meta{font-size:.8rem;color:var(--mut);white-space:nowrap}
-@media (max-width:520px){.rows .meta{display:none}.rows a{grid-template-columns:56px 1fr}}
+@media (max-width:620px){.rows .tg,.rows .num,.rows .head .c{display:none}.rows a,.rows .head{grid-template-columns:56px minmax(0,1fr)}}
 .mut,small{color:var(--mut)}.crumbs{font-size:.9rem;margin-bottom:.4rem;overflow-wrap:anywhere}
 .tags{display:flex;flex-wrap:wrap;gap:.35rem;padding:0;margin:.4rem 0;list-style:none}
 a.tag{display:inline-block;padding:.05rem .5rem;border-radius:999px;border:1px solid var(--bd);font-size:.85rem;background:var(--card)}
@@ -808,7 +980,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
     def layout(title: str, *content, header_search: bool = True):
         return (Title(f"{title} · {cfg.title}"),
                 Header(A(cfg.title, href="/", cls="brand"),
-                       Nav(A("Browse", href="/browse/"), A("Tags", href="/tags"), A("Collections", href="/collections")),
+                       Nav(A("Browse", href="/browse/"), A("Tags", href="/tags"), A("Collections", href="/collections"),
+                           A("Settings", href="/settings")),
                        Form(Input(type="search", name="q", id="q", placeholder="Search  ( / )", aria_label="Search"),
                             action="/search", method="get", role="search") if header_search else ""),
                 Main(*content))
@@ -916,15 +1089,36 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
     def browse_root():
         return RedirectResponse("/browse/", status_code=307)
 
-    def file_row(row) -> object:
-        key = row_key(row)
-        meta = [row["kind"], human_size(row["size"] or 0) if row["kind"] in MEDIA_KINDS else "",
-                time.strftime("%Y-%m-%d", time.localtime(row["mtime"] or 0))]
-        name = row["relpath"].rsplit("/", 1)[-1]
+    def file_row(row, show_dir: bool = False) -> object:
+        key, name = row_key(row), basename(row)
+        sub = []
+        if row["title"] != name.rsplit(".", 1)[0] and row["title"] != name:
+            sub.append(name)
+        if show_dir and row["dir"]:
+            sub.append(row["dir"] + "/")
         return Li(A(Div(thumb(row), cls="th"),
-                    Span(row["title"], Small(f"  {name}") if row["title"] != name.rsplit(".", 1)[0] else "", cls="name"),
-                    Span(" · ".join(m for m in meta if m), cls="meta"),
+                    Span(row["title"], Small(" · ".join(sub), cls="sub") if sub else "", cls="name"),
+                    Span(" ".join("#" + t for t in row["tags"]), cls="tg"),
+                    Span(human_size(row["size"] or 0) if row["kind"] in MEDIA_KINDS else "", cls="num meta"),
+                    Span(time.strftime("%Y-%m-%d", time.localtime(row["mtime"] or 0)), cls="num meta"),
                     href=href_for(key, row["kind"]), title=key))
+
+    def browse_rows(source: str, rel: str, recursive: bool) -> list[dict]:
+        sql = ("SELECT i.*, (SELECT group_concat(tag, char(31)) FROM tags t WHERE t.item_id=i.id) AS tagstr"
+               " FROM items i WHERE i.source=?")
+        args: list = [source]
+        if not recursive:
+            sql += " AND i.dir=?"
+            args.append(rel)
+        elif rel:
+            sql += " AND (i.dir=? OR i.dir LIKE ? ESCAPE '\\')"
+            args += [rel, rel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"]
+        out = []
+        for r in lib.conn().execute(sql, args):
+            d = dict(r)
+            d["tags"] = sorted(d.pop("tagstr").split("\x1f")) if d["tagstr"] else []
+            out.append(d)
+        return out
 
     @get("/browse/{path:path}")
     def browse(path: str, req):
@@ -932,43 +1126,208 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         if not sp:
             return not_found()
         source, rel, abspath = sp
-        dirs = []
-        try:
-            for e in sorted(os.scandir(abspath), key=lambda e: e.name.lower()):
-                sub = f"{rel}/{e.name}" if rel else e.name
-                if (e.name.startswith(".") or is_ignored(cfg, sub) or (not cfg.follow_symlinks and e.is_symlink())
-                        or not e.is_dir() or (source == "main" and sub == SIDECAR_DIR)):
-                    continue
-                dirs.append(e.name)
-        except OSError:
-            pass
-        rows = lib.conn().execute("SELECT * FROM items i WHERE source=? AND dir=? ORDER BY lower(relpath)",
-                                  (source, rel)).fetchall()
-        # ?view= wins and is remembered in a cookie; list is the default.
-        asked = req.query_params.get("view", "")
-        view = asked if asked in ("grid", "list") else req.cookies.get("mn_view", "list")
+        st = load_settings(cfg)
+        qp = req.query_params
+        q = qp.get("q", "").strip()[:200]
+        flt = st.filter(qp.get("f", ""))
+        # Explicit ?view= / ?sort= win and are remembered in cookies; then the saved filter's sort; then defaults.
+        asked_view, asked_sort = qp.get("view", ""), qp.get("sort", "")
+        view = asked_view if asked_view in ("grid", "list") else req.cookies.get("mn_view", st.default_view)
         view = view if view in ("grid", "list") else "list"
-        toggle = Div(*[A(v.title(), href=f"?view={v}", cls="on" if v == view else "", hx_get=f"?view={v}",
-                         hx_target="main", hx_select="main", hx_swap="outerHTML", hx_push_url="true",
-                         aria_current="true" if v == view else None) for v in ("list", "grid")],
+        sort = (asked_sort if asked_sort in SORTS else (flt.sort if flt and flt.sort else
+                req.cookies.get("mn_sort", st.default_sort)))
+        sort = sort if sort in SORTS else "name-asc"
+
+        def url(**change) -> str:
+            params = {"q": q, "f": flt.id if flt else "", "sort": asked_sort if asked_sort in SORTS else ""}
+            params.update(change)
+            params = {k: v for k, v in params.items() if v}
+            return "?" + urlencode(params) if params else "?"
+
+        dirs = []
+        if not (flt and (flt.recursive or flt.kinds or flt.tags or flt.min_mb is not None
+                         or flt.max_mb is not None or flt.days is not None)):
+            try:
+                for e in os.scandir(abspath):
+                    sub = f"{rel}/{e.name}" if rel else e.name
+                    if (e.name.startswith(".") or is_ignored(cfg, sub) or (not cfg.follow_symlinks and e.is_symlink())
+                            or not e.is_dir() or (source == "main" and sub == SIDECAR_DIR)):
+                        continue
+                    if text_matches(q, e.name) and (not flt or text_matches(flt.text, e.name)):
+                        dirs.append(e.name)
+            except OSError:
+                pass
+            dirs.sort(key=natural_key, reverse=sort == "name-desc")
+        now = time.time()
+        rows = [r for r in browse_rows(source, rel, bool(flt and flt.recursive))
+                if text_matches(q, basename(r), r["title"]) and (not flt or flt.matches(r, now))]
+        rows = sort_rows(rows, sort)
+        total, rows = len(rows), rows[:MAX_ROWS]
+
+        here = "/browse/" + qk(path)
+        swap = dict(hx_target="main", hx_select="main", hx_swap="outerHTML", hx_push_url="true")
+        toggle = Div(*[A(v.title(), href=url(view=v), hx_get=url(view=v), cls="on" if v == view else "",
+                         aria_current="true" if v == view else None, **swap) for v in ("list", "grid")],
                      cls="seg", role="group", aria_label="View")
+        chips = Div(A("All", href=url(f=""), hx_get=url(f=""), cls="chip" + (" on" if not flt else ""), **swap),
+                    *[A(f.name, href=url(f=f.id), hx_get=url(f=f.id), title=f.summary(),
+                        cls="chip" + (" on" if flt and flt.id == f.id else ""), **swap) for f in st.filters],
+                    A("+ filter", href="/settings#new", cls="mut", style="font-size:.85rem"),
+                    cls="chips", aria_label="Saved filters")
+        tools = Form(
+            Input(type="search", name="q", id="filter", value=q, placeholder="Filter by name", aria_label="Filter by name",
+                  autocomplete="off", hx_get=here, hx_trigger="input changed delay:250ms, search", hx_target="#listing",
+                  hx_select="#listing", hx_swap="outerHTML", hx_include="[name=f]", hx_push_url="true"),
+            Select(*[Option(label, value=k, selected=k == sort) for k, label in SORTS.items()], name="sort",
+                   aria_label="Sort", hx_get=here, hx_trigger="change", hx_include="closest form", **swap),
+            Input(type="hidden", name="f", value=flt.id) if flt else "",
+            method="get", cls="tools", role="search")
+
+        def head_link(fld: str, label: str, cls: str = ""):
+            cur, _, d = sort.partition("-")
+            nxt = f"{fld}-{('asc' if d == 'desc' else 'desc') if cur == fld else FIRST_DIR[fld]}"
+            arrow = (" ↑" if d == "asc" else " ↓") if cur == fld else ""
+            return Span(A(label + arrow, href=url(sort=nxt), hx_get=url(sort=nxt), cls="on" if cur == fld else "",
+                          **swap), cls=cls)
+
+        recursive = bool(flt and flt.recursive)
+        if view == "grid":
+            files = Ul(*[card(r) for r in rows], cls="grid files")
+        else:
+            head = Li(Div(Span(), head_link("name", "Name"), head_link("tags", "Tags", "c"),
+                          head_link("size", "Size", "c num"), head_link("date", "Modified", "c num"), cls="head"))
+            files = Ul(head, *[file_row(r, recursive) for r in rows], cls="rows")
         title = rel.rsplit("/", 1)[-1] if rel else ("Home folder" if source == "main" else source)
         others = [Li(A(f"Source: {s}", href="/browse/" + qk(s + ":"))) for s in cfg.sources if s != "main"]
         folders = Ul(*[Li(A(Img(src="/icon/folder.svg", alt=""), Span(d),
                             href="/browse/" + qk(make_key(source, f"{rel}/{d}" if rel else d)), title=d))
                        for d in dirs], cls="folders")
-        if view == "grid":
-            files = Ul(*[card(r) for r in rows], cls="grid files")
-        else:
-            files = Ul(*[file_row(r) for r in rows], cls="rows")
-        page = layout(title, crumbs(source, rel), Div(H1(title), toggle, cls="titlebar"),
-                      Ul(*others) if (others and not rel and source == "main") else "",
-                      Section(H2(f"Folders ({len(dirs)})"), folders) if dirs else "",
-                      Section(H2(f"Files ({len(rows)})"), files) if rows else "",
-                      P("This folder is empty.", cls="mut") if not (dirs or rows) else "")
-        if asked in ("grid", "list"):
-            page = page + (cookie("mn_view", asked, max_age=365 * 24 * 3600, path="/"),)
+        filtered = bool(q or flt)
+        listing = Div(
+            Div(chips, toggle, cls="bar"),
+            Section(H2(f"Folders ({len(dirs)})"), folders) if dirs else "",
+            Section(H2(f"Files ({total})" + (" matching" if filtered else "") +
+                       (" in this folder and below" if recursive else "")),
+                    P(f"Showing the first {MAX_ROWS}.", cls="mut") if total > MAX_ROWS else "", files) if rows else "",
+            P("Nothing matches." if filtered else "This folder is empty.", cls="mut") if not (dirs or rows) else "",
+            id="listing")
+        page = layout(title, crumbs(source, rel), H1(title),
+                      Ul(*others) if (others and not rel and source == "main") else "", tools, listing)
+        year = 365 * 24 * 3600
+        if asked_view in ("grid", "list"):
+            page += (cookie("mn_view", asked_view, max_age=year),)
+        if asked_sort in SORTS:
+            page += (cookie("mn_sort", asked_sort, max_age=year),)
         return page
+
+    # -- settings
+
+    settings_lock = threading.Lock()
+
+    def filter_form(f: SavedFilter | None, all_tags: list[str]):
+        f = f or SavedFilter(id="", name="")
+        return Form(
+            Input(type="hidden", name="id", value=f.id),
+            Label("Name", Input(name="name", value=f.name, required=True, maxlength=60, placeholder="e.g. Big videos")),
+            Label("Name contains", Input(name="text", value=f.text, placeholder="words to match; -word to exclude")),
+            Fieldset(Legend("Kinds (none ticked means any)"),
+                     *[Label(Input(type="checkbox", name="kinds", value=k, checked=k in f.kinds), k, cls="inline")
+                       for k in ALL_KINDS]),
+            Label("Tags (all must match; nested tags count)",
+                  Input(name="tags", value=", ".join(f.tags), list="taglist", placeholder="family, travel/nsw")),
+            Datalist(*[Option(value=t) for t in all_tags], id="taglist"),
+            Div(Label("At least (MB)", Input(type="number", name="min_mb", min="0", step="any",
+                                             value="" if f.min_mb is None else f"{f.min_mb:g}")),
+                Label("At most (MB)", Input(type="number", name="max_mb", min="0", step="any",
+                                            value="" if f.max_mb is None else f"{f.max_mb:g}")), cls="pair"),
+            Label("Modified in the last … days", Input(type="number", name="days", min="0", step="1",
+                                                       value="" if f.days is None else str(f.days))),
+            Label(Input(type="checkbox", name="recursive", value="1", checked=f.recursive),
+                  "Include subfolders", cls="inline"),
+            Label("Sort", Select(Option("Keep current sort", value=""),
+                                 *[Option(label, value=k, selected=k == f.sort) for k, label in SORTS.items()],
+                                 name="sort")),
+            Div(Button("Save filter", cls="btn", type="submit"),
+                A("Cancel", href="/settings") if f.id else "", cls="row"),
+            method="post", action="/settings/filter", cls="form", id="new")
+
+    @get("/settings")
+    def settings_page(edit: str = ""):
+        st = load_settings(cfg)
+        all_tags = [r[0] for r in lib.conn().execute("SELECT DISTINCT tag FROM tags ORDER BY tag")]
+        editing = st.filter(edit)
+        saved = Ul(*[Li(A(f.name, href=f"/browse/?f={quote(f.id)}"), Span(f.summary(), cls="mut"),
+                        A("Edit", href=f"/settings?edit={quote(f.id)}#new"),
+                        Form(Input(type="hidden", name="id", value=f.id),
+                             Button("Delete", cls="linkbtn", type="submit"),
+                             method="post", action="/settings/filter/delete",
+                             onsubmit=f"return confirm('Delete the filter {html.escape(f.name, quote=True)}?')"))
+                     for f in st.filters], cls="saved") if st.filters else P("No saved filters yet.", cls="mut")
+        defaults = Form(
+            Div(Label("Default view", Select(*[Option(v.title(), value=v, selected=v == st.default_view)
+                                               for v in ("list", "grid")], name="default_view")),
+                Label("Default sort", Select(*[Option(label, value=k, selected=k == st.default_sort)
+                                               for k, label in SORTS.items()], name="default_sort")), cls="pair"),
+            P("Choosing List or Grid, or a sort, on a folder page overrides these in this browser.", cls="mut"),
+            Div(Button("Save defaults", cls="btn", type="submit"), cls="row"),
+            method="post", action="/settings/defaults", cls="form")
+        return layout("Settings", H1("Settings"),
+                      H2("Saved filters"),
+                      P("Saved filters appear as buttons above every folder. They're stored in ",
+                        Span(".media-notes/settings.yaml", style="font-family:monospace"), " in your media folder.",
+                        cls="mut"),
+                      saved,
+                      H2(f"Edit “{editing.name}”" if editing else "New filter"), filter_form(editing, all_tags),
+                      H2("Defaults"), defaults)
+
+    def back_to_settings():
+        return RedirectResponse("/settings", status_code=303)
+
+    @app.route("/settings/filter", methods=["POST"])
+    async def save_filter(req):
+        form = await req.form()
+        data = {k: form.get(k) for k in ("id", "name", "text", "tags", "min_mb", "max_mb", "days", "sort")}
+        data["kinds"] = form.getlist("kinds")
+        data["recursive"] = form.get("recursive") == "1"
+        old_id = (form.get("id") or "").strip()
+        data["id"] = old_id or data.get("name") or ""
+        f = SavedFilter.from_dict(data)
+        if f is None:
+            return back_to_settings()
+        with settings_lock:
+            st = load_settings(cfg)
+            idx = next((i for i, x in enumerate(st.filters) if x.id == old_id), None) if old_id else None
+            if idx is None:  # new: make the id unique
+                base, n = f.id, 2
+                while st.filter(f.id):
+                    f.id, n = f"{base}-{n}", n + 1
+                st.filters.append(f)
+            else:
+                f.id = old_id
+                st.filters[idx] = f
+            save_settings(cfg, st)
+        return back_to_settings()
+
+    @app.route("/settings/filter/delete", methods=["POST"])
+    async def delete_filter(req):
+        fid = (await req.form()).get("id", "")
+        with settings_lock:
+            st = load_settings(cfg)
+            st.filters = [f for f in st.filters if f.id != fid]
+            save_settings(cfg, st)
+        return back_to_settings()
+
+    @app.route("/settings/defaults", methods=["POST"])
+    async def save_defaults(req):
+        form = await req.form()
+        with settings_lock:
+            st = load_settings(cfg)
+            if form.get("default_view") in ("list", "grid"):
+                st.default_view = form.get("default_view")
+            if form.get("default_sort") in SORTS:
+                st.default_sort = form.get("default_sort")
+            save_settings(cfg, st)
+        return back_to_settings()
 
     def neighbours(row, in_key: str):
         """(prev, next, suffix) within a collection (?in=) or else the item's folder."""

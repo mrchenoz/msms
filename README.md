@@ -150,6 +150,29 @@ follow_symlinks: false
 
 Notes for files in an extra source go in the main folder at `_sidecars/<source>/<path>.md`, for example `_sidecars/movies/film.mkv.md`.
 
+## Sort and filter folders
+
+Each folder page has a **Filter by name** box and a **sort** menu at the top, above the files.
+
+- **Filter by name** narrows the folders and files as you type. Every word must appear; put `-` in front of a word to exclude it (`beach -manly`).
+- **Sort** by name, modified date, size or tags, either way round. Names sort naturally, so `IMG_2` comes before `IMG_10`. Files with no tags always go last when sorting by tags.
+- In **List** view, click a column heading (Name, Tags, Size, Modified) to sort by it, and click again to reverse.
+- Your List or Grid choice and your sort are remembered in this browser as you move between folders.
+
+### Saved filters
+
+**Settings** (top menu) lets you save combinations, such as "videos over 500 MB, newest first, including subfolders". Each saved filter appears as a button above every folder; click it to apply, and **All** to clear it. A filter can combine:
+
+- words the name must contain or exclude
+- kinds (video, image, audio, page, collection)
+- tags, all of which must match (nested tags count, so `travel` matches `travel/nsw`)
+- minimum and maximum size in MB
+- modified in the last N days
+- whether to include subfolders
+- a sort to switch to
+
+Settings also sets the default view and sort. Everything is saved in one file, `.media-notes/settings.yaml` in your media folder, written safely so it's never half-saved. It's plain YAML, so you can edit it by hand while the app is stopped. Back it up with your media if you care about your filters; deleting `.media-notes/` resets them.
+
 ## Keyboard
 
 - `/` focuses search.

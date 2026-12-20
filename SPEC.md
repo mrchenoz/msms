@@ -67,6 +67,7 @@ media-root/
 │   └── best-of-2026.md       # collection page
 └── .media-notes/
     ├── config.yaml           # optional
+    ├── settings.yaml         # written by the Settings page: saved filters, defaults
     ├── index.db              # SQLite cache
     └── thumbs/               # generated thumbnails
 ```
@@ -199,6 +200,8 @@ UI requirements:
 - Server-rendered HTML with HTMX partial updates. No SPA.
 - Works on a phone-width screen.
 - Keyboard: `/` focuses search, arrow keys move between items in a grid or collection.
+- Folder pages (added after v0): list view by default with List/Grid toggle; folders as a compact grid above files; a "Filter by name" box and a sort menu (name, modified date, size, tags; both directions); clickable column headings in list view. View and sort are remembered in cookies.
+- `/settings` (added after v0): saved filters (name words with `-word` exclusions, kinds, tags, size range, modified within N days, include subfolders, sort) shown as one-click buttons on folder pages, plus default view and sort. Stored in `.media-notes/settings.yaml`, written atomically. One file for the whole library, not one per folder, so media folders stay clean.
 - Light and dark theme following the system setting.
 - Video player is the native `<video controls>` element. Load `.vtt` subtitles sitting beside the file if present.
 

@@ -341,3 +341,103 @@ def test_browse_lists_folders_before_files(lib_root):
     html = TestClient(app_mod.create_app(lib_root)).get("/browse/photos").text
     assert "Folders (1)" in html and "Files (3)" in html
     assert html.index("2026 Cairns") < html.index("Sunset over the harbour")
+
+
+# ---------------------------------------------------------------- sort, filter, settings
+
+def fake(name, size=0, mtime=0, tags=(), kind="image", title=None):
+    return {"relpath": f"d/{name}", "title": title or name.rsplit(".", 1)[0], "size": size, "mtime": mtime,
+            "tags": list(tags), "kind": kind, "dir": "d"}
+
+
+def names(rows):
+    return [r["relpath"][2:] for r in rows]
+
+
+def test_sort_rows():
+    rows = [fake("IMG_10.jpg", 5, 3, ["b"]), fake("IMG_2.jpg", 9, 1), fake("a.jpg", 1, 2, ["a"])]
+    assert names(app_mod.sort_rows(rows, "name-asc")) == ["a.jpg", "IMG_2.jpg", "IMG_10.jpg"]  # natural order
+    assert names(app_mod.sort_rows(rows, "name-desc")) == ["IMG_10.jpg", "IMG_2.jpg", "a.jpg"]
+    assert names(app_mod.sort_rows(rows, "size-desc")) == ["IMG_2.jpg", "IMG_10.jpg", "a.jpg"]
+    assert names(app_mod.sort_rows(rows, "date-asc")) == ["IMG_2.jpg", "a.jpg", "IMG_10.jpg"]
+    assert names(app_mod.sort_rows(rows, "tags-asc")) == ["a.jpg", "IMG_10.jpg", "IMG_2.jpg"]
+    assert names(app_mod.sort_rows(rows, "tags-desc")) == ["IMG_10.jpg", "a.jpg", "IMG_2.jpg"]  # untagged last
+    assert names(app_mod.sort_rows(rows, "bogus")) == ["a.jpg", "IMG_2.jpg", "IMG_10.jpg"]
+
+
+def test_text_matches():
+    assert app_mod.text_matches("", "anything")
+    assert app_mod.text_matches("bondi BEACH", "bondi-beach.mp4")
+    assert not app_mod.text_matches("bondi coogee", "bondi-beach.mp4")
+    assert not app_mod.text_matches("beach -bondi", "bondi-beach.mp4")
+    assert app_mod.text_matches("beach -manly", "bondi-beach.mp4")
+
+
+def test_saved_filter_matching_and_cleaning():
+    f = app_mod.SavedFilter.from_dict({"name": "Big videos!", "kinds": ["video", "nope"], "tags": "#Travel",
+                                       "min_mb": "1", "max_mb": "-3", "days": "x", "sort": "evil", "recursive": 1})
+    assert (f.id, f.kinds, f.tags, f.min_mb, f.max_mb, f.days, f.sort, f.recursive) == \
+        ("big-videos", ["video"], ["travel"], 1.0, None, None, "", True)
+    vid = fake("a.mp4", 2_000_000, tags=["travel/nsw"], kind="video")
+    assert f.matches(vid)
+    assert not f.matches(fake("b.mp4", 500_000, tags=["travel"], kind="video"))  # too small
+    assert not f.matches(fake("c.jpg", 2_000_000, tags=["travel"]))               # wrong kind
+    assert not f.matches(fake("d.mp4", 2_000_000, kind="video"))                  # untagged
+    recent = app_mod.SavedFilter(id="r", name="r", days=7)
+    assert recent.matches(fake("e.jpg", mtime=1_000_000), now=1_000_000 + 86400)
+    assert not recent.matches(fake("e.jpg", mtime=1_000_000), now=1_000_000 + 8 * 86400)
+    assert app_mod.SavedFilter.from_dict({"name": "  "}) is None
+
+
+def test_settings_round_trip(lib_root):
+    cfg = app_mod.load_config(lib_root)
+    cfg.data_dir.mkdir(exist_ok=True)
+    assert app_mod.load_settings(cfg).filters == []  # no file yet
+    st = app_mod.Settings(default_view="grid", default_sort="size-desc",
+                          filters=[app_mod.SavedFilter(id="x", name="X", kinds=["video"], recursive=True)])
+    app_mod.save_settings(cfg, st)
+    again = app_mod.load_settings(cfg)
+    assert again == st
+    assert not list(cfg.data_dir.glob("*.tmp"))
+    (cfg.data_dir / "settings.yaml").write_text("filters: [{name: [broken}")  # bad YAML falls back to defaults
+    assert app_mod.load_settings(cfg) == app_mod.Settings()
+
+
+def test_browse_quick_filter_and_sort(client):
+    html = client.get("/browse/photos", params={"q": "sun"}).text
+    assert "Sunset over the harbour" in html and "blue-mountains" not in html and "Files (1) matching" in html
+    r = client.get("/browse/photos", params={"sort": "size-desc"})
+    assert "mn_sort=size-desc" in r.headers.get("set-cookie", "")
+    html = client.get("/browse/photos").text                      # sort remembered
+    assert '<option value="size-desc" selected>' in html
+    assert html.index("Sunset over the harbour") < html.index("uluru")  # 15 KB before 1.5 KB
+    assert "Nothing matches." in client.get("/browse/photos", params={"q": "zzz"}).text
+
+
+def test_settings_create_apply_edit_delete(client):
+    r = client.post("/settings/filter", data={"name": "Family videos", "kinds": ["video"], "tags": "family",
+                                              "recursive": "1", "sort": "name-desc"}, follow_redirects=False)
+    assert r.status_code == 303
+    html = client.get("/settings").text
+    assert "Family videos" in html and "includes subfolders" in html
+    root = client.get("/browse/").text
+    assert 'href="?f=family-videos"' in root
+    html = client.get("/browse/", params={"f": "family-videos"}).text
+    assert "Bondi beach day" in html and "clips/" in html and "Folders (" not in html
+    assert "Sunset over the harbour" not in html and "fractal" not in html
+    client.post("/settings/filter", data={"name": "Family videos"})  # same name again gets a new id
+    assert "family-videos-2" in client.get("/settings").text
+    client.post("/settings/filter", data={"id": "family-videos", "name": "Renamed", "kinds": ["image"]})
+    html = client.get("/settings").text
+    assert "Renamed" in html and "edit=family-videos" in html
+    client.post("/settings/filter/delete", data={"id": "family-videos"})
+    client.post("/settings/filter/delete", data={"id": "family-videos-2"})
+    assert "No saved filters yet." in client.get("/settings").text
+
+
+def test_settings_defaults_apply(client):
+    client.post("/settings/defaults", data={"default_view": "grid", "default_sort": "date-desc"})
+    html = client.get("/browse/photos").text
+    assert "grid files" in html and '<option value="date-desc" selected>' in html
+    client.post("/settings/defaults", data={"default_view": "nonsense"})
+    assert "grid files" in client.get("/browse/photos").text  # invalid value ignored
