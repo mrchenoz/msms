@@ -39,6 +39,46 @@ uv run app.py sample-root --port 8080 --reload      # restart when app.py change
 - The first run creates `.media-notes/` inside the media folder (index, thumbnails, optional config). Delete it whenever you like: the next start rebuilds it.
 - Press **Rescan** on the home page (or `POST /rescan`) after adding files.
 
+## Running without the internet
+
+The app makes no network calls at runtime: HTMX is bundled in `static/`, there are no web fonts or CDN links, and a test checks that pages contain no external URLs. Only `uv` needs the internet, and only once, to download Python and the packages.
+
+1. While online, do the one-off setup from the repo folder. The second command downloads the exact package versions pinned in `app.py.lock` and caches them. `--help` just exits once that's done.
+
+   ```bash
+   uv python install 3.12
+   ```
+
+   ```bash
+   uv run app.py --help
+   ```
+
+   To run the tests offline later, cache their extras now as well:
+
+   ```bash
+   uv run --with pytest --with-requirements app.py pytest
+   ```
+
+2. From then on, run with `--offline`. This makes `uv` use only its cache and never wait on the network:
+
+   ```bash
+   uv run --offline app.py /media/usb/library
+   ```
+
+   Or set it once for the shell, or in your `~/.bashrc`:
+
+   ```bash
+   export UV_OFFLINE=1
+   ```
+
+Without `--offline`, a run with no network usually still works from the cache, but `uv` may try the network first and pause. With an empty cache, `--offline` stops straight away with "Network connectivity is disabled", rather than hanging.
+
+Things that need the internet again:
+
+- `uv cache clean` empties the cache, and `uv cache prune` can remove entries this app needs. Avoid both on an offline Pi.
+- Editing the dependency list at the top of `app.py`. Afterwards, run `uv lock --script app.py` while online, then step 1 again.
+- Moving to a new machine. The cache lives in `~/.cache/uv`, so do step 1 there too. `app.py.lock` already covers 64-bit ARM, so a Pi gets the right packages.
+
 ## Folder conventions
 
 | File | Becomes |
@@ -79,7 +119,7 @@ Notes for files in an extra source go in the main folder at `_sidecars/<source>/
 - Scans never read file contents. They only look at names, sizes and modification times. On a laptop, 10,000 files index in under a second on the first run and about a third of a second after that, using about 70 MB. Expect a Pi to be several times slower but well inside the one-minute target.
 - Thumbnails are made on first view, two at a time, and cached in `.media-notes/thumbs/`. The first visit to a big folder fills in gradually.
 - No transcoding: browsers play what they can. MP4 (H.264/AAC) and WebM play everywhere. MKV often won't, so its page offers **Download** and **Open in VLC**.
-- To start on boot, a user service is enough. Adjust the paths and save this as `~/.config/systemd/user/msms.service`:
+- To start on boot, a user service is enough. `--offline` stops start-up stalling if the network isn't up yet; do the one-off setup above first. Adjust the paths and save this as `~/.config/systemd/user/msms.service`:
 
   ```ini
   [Unit]
@@ -87,7 +127,7 @@ Notes for files in an extra source go in the main folder at `_sidecars/<source>/
 
   [Service]
   WorkingDirectory=%h/msms
-  ExecStart=%h/.local/bin/uv run app.py /media/usb/library --host 0.0.0.0
+  ExecStart=%h/.local/bin/uv run --offline app.py /media/usb/library --host 0.0.0.0
   Restart=on-failure
 
   [Install]
@@ -116,6 +156,7 @@ uv run --with pytest --with-requirements app.py pytest
 
 ```
 app.py              the whole app, with a PEP 723 dependency header
+app.py.lock         exact package versions for app.py (uv lock --script app.py)
 SPEC.md             the design spec
 static/htmx.min.js  vendored HTMX 2.0.7 (0BSD licence, see static/htmx.LICENSE)
 sample-root/        a tiny generated test library
