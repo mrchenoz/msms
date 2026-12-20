@@ -320,3 +320,24 @@ def test_runs_without_ffmpeg(lib_root, monkeypatch):
     assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")
     assert c.get("/thumb/photos/sunset.jpg").headers["content-type"] == "image/jpeg"
     assert c.get("/item/clips/bondi-beach.mp4").status_code == 200
+
+
+# ---------------------------------------------------------------- browse view
+
+def test_browse_defaults_to_list_and_remembers_choice(client):
+    html = client.get("/browse/").text
+    assert 'class="folders"' in html and 'class="rows"' not in html  # root has only folders
+    html = client.get("/browse/clips").text
+    assert 'class="rows"' in html and "grid files" not in html       # list is the default
+    r = client.get("/browse/clips", params={"view": "grid"})
+    assert "grid files" in r.text and "mn_view=grid" in r.headers.get("set-cookie", "")
+    assert "grid files" in client.get("/browse/photos").text          # cookie carries to other folders
+    client.get("/browse/clips", params={"view": "list"})
+    assert 'class="rows"' in client.get("/browse/photos").text
+
+
+def test_browse_lists_folders_before_files(lib_root):
+    (lib_root / "photos" / "2026 Cairns").mkdir()
+    html = TestClient(app_mod.create_app(lib_root)).get("/browse/photos").text
+    assert "Folders (1)" in html and "Files (3)" in html
+    assert html.index("2026 Cairns") < html.index("Sunset over the harbour")

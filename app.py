@@ -37,7 +37,7 @@ from urllib.parse import quote, urlencode
 
 import frontmatter
 import yaml
-from fasthtml.common import (A, Button, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
+from fasthtml.common import (A, Button, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
                              Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
                              Span, Style, Title, Ul, FastHTML)
 from markdown_it import MarkdownIt
@@ -725,8 +725,22 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .card .th img{width:100%;height:100%;object-fit:cover}.card .th img.icon{width:40%;height:40%;object-fit:contain}
 .card .cap{padding:.35rem .5rem;font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .card.broken{border-style:dashed;color:var(--bad)}
-.list .grid{grid-template-columns:1fr;gap:.3rem}.list .card{display:flex;align-items:center}
-.list .card .th{width:64px;flex:none;aspect-ratio:16/10}.list .card .cap{white-space:normal}
+.titlebar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}
+.seg{display:inline-flex;border:1px solid var(--bd);border-radius:6px;overflow:hidden}
+.seg a{padding:.25rem .8rem;color:var(--fg);background:var(--card)}.seg a+a{border-left:1px solid var(--bd)}
+.seg a.on{background:var(--acc);color:var(--bg)}.seg a:hover{text-decoration:none}
+.folders{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:.4rem;padding:0;margin:0;list-style:none}
+.folders a{display:flex;align-items:center;gap:.5rem;padding:.4rem .6rem;border:1px solid var(--bd);border-radius:6px;background:var(--card);color:var(--fg);min-width:0}
+.folders a span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folders img{width:20px;height:20px;flex:none}
+.folders a:hover,.rows a:hover{text-decoration:none;border-color:var(--acc)}.folders a:focus,.rows a:focus{outline:3px solid var(--acc);outline-offset:1px}
+.files.grid{grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.6rem}
+.rows{list-style:none;padding:0;margin:0;border:1px solid var(--bd);border-radius:8px;overflow:hidden;background:var(--card)}
+.rows li+li{border-top:1px solid var(--bd)}
+.rows a{display:grid;grid-template-columns:56px 1fr auto;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
+.rows .th{width:56px;aspect-ratio:16/10;background:var(--bg);border-radius:4px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.rows .th img{width:100%;height:100%;object-fit:cover}.rows .th img.icon{width:60%;height:60%;object-fit:contain}
+.rows .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rows .meta{font-size:.8rem;color:var(--mut);white-space:nowrap}
+@media (max-width:520px){.rows .meta{display:none}.rows a{grid-template-columns:56px 1fr}}
 .mut,small{color:var(--mut)}.crumbs{font-size:.9rem;margin-bottom:.4rem;overflow-wrap:anywhere}
 .tags{display:flex;flex-wrap:wrap;gap:.35rem;padding:0;margin:.4rem 0;list-style:none}
 a.tag{display:inline-block;padding:.05rem .5rem;border-radius:999px;border:1px solid var(--bd);font-size:.85rem;background:var(--card)}
@@ -750,15 +764,24 @@ document.addEventListener('keydown', e => {
   if (e.key === '/' && !typing) { const q = document.getElementById('q'); if (q) { e.preventDefault(); q.focus(); q.select(); } return; }
   if (typing || e.altKey || e.ctrlKey || e.metaKey || (t.matches && t.matches('video,audio'))) return;
   if (!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) return;
-  const cards = [...document.querySelectorAll('.grid > li > a.card')];
+  const cards = [...document.querySelectorAll('.grid > li > a.card, .folders > li > a, .rows > li > a')];
   const i = cards.indexOf(document.activeElement);
   if (i >= 0 || (cards.length && !document.querySelector('a[rel=prev],a[rel=next]'))) {
     e.preventDefault();
     if (i < 0) { cards[0].focus(); return; }
-    let cols = cards.filter(c => c.offsetTop === cards[0].offsetTop).length || 1, j = i;
-    if (e.key === 'ArrowRight') j = i + 1; else if (e.key === 'ArrowLeft') j = i - 1;
-    else if (e.key === 'ArrowDown') j = i + cols; else j = i - cols;
-    if (cards[j]) cards[j].focus();
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      const c = cards[i + (e.key === 'ArrowRight' ? 1 : -1)]; if (c) c.focus(); return;
+    }
+    // Up/down: the nearest card in the next row above or below, closest horizontally.
+    const r = cards[i].getBoundingClientRect(), down = e.key === 'ArrowDown';
+    let best = null, bd = Infinity;
+    for (const c of cards) {
+      const q = c.getBoundingClientRect(), dy = down ? q.top - r.bottom : r.top - q.bottom;
+      if (dy < -2) continue;
+      const d = dy * 10000 + Math.abs(q.left - r.left);
+      if (d < bd) { bd = d; best = c; }
+    }
+    if (best) { best.focus(); best.scrollIntoView({block: 'nearest'}); }
     return;
   }
   const rel = {ArrowLeft: 'prev', ArrowRight: 'next'}[e.key];
@@ -893,8 +916,18 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
     def browse_root():
         return RedirectResponse("/browse/", status_code=307)
 
+    def file_row(row) -> object:
+        key = row_key(row)
+        meta = [row["kind"], human_size(row["size"] or 0) if row["kind"] in MEDIA_KINDS else "",
+                time.strftime("%Y-%m-%d", time.localtime(row["mtime"] or 0))]
+        name = row["relpath"].rsplit("/", 1)[-1]
+        return Li(A(Div(thumb(row), cls="th"),
+                    Span(row["title"], Small(f"  {name}") if row["title"] != name.rsplit(".", 1)[0] else "", cls="name"),
+                    Span(" · ".join(m for m in meta if m), cls="meta"),
+                    href=href_for(key, row["kind"]), title=key))
+
     @get("/browse/{path:path}")
-    def browse(path: str, view: str = ""):
+    def browse(path: str, req):
         sp = safe_path(cfg, path, want="dir")
         if not sp:
             return not_found()
@@ -911,21 +944,31 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             pass
         rows = lib.conn().execute("SELECT * FROM items i WHERE source=? AND dir=? ORDER BY lower(relpath)",
                                   (source, rel)).fetchall()
-        view = "list" if view == "list" else "grid"
-        other = "grid" if view == "list" else "list"
-        listing = Div(
-            Div(A(f"Show as {other}", href=f"?view={other}", hx_get=f"?view={other}", hx_target="#listing",
-                  hx_select="#listing", hx_swap="outerHTML", hx_push_url="true"), cls="row"),
-            H2("Folders") if dirs else "",
-            Ul(*[Li(A(Div(Img(src="/icon/folder.svg", alt="", cls="icon"), cls="th"), Div(d, cls="cap"),
-                      href="/browse/" + qk(make_key(source, f"{rel}/{d}" if rel else d)), cls="card"))
-                 for d in dirs], cls="grid") if dirs else "",
-            H2("Files") if dirs else "", grid(rows),
-            id="listing", cls=view)
-        others = [Li(A(f"Source: {s}", href="/browse/" + qk(s + ":"))) for s in cfg.sources if s != "main"]
+        # ?view= wins and is remembered in a cookie; list is the default.
+        asked = req.query_params.get("view", "")
+        view = asked if asked in ("grid", "list") else req.cookies.get("mn_view", "list")
+        view = view if view in ("grid", "list") else "list"
+        toggle = Div(*[A(v.title(), href=f"?view={v}", cls="on" if v == view else "", hx_get=f"?view={v}",
+                         hx_target="main", hx_select="main", hx_swap="outerHTML", hx_push_url="true",
+                         aria_current="true" if v == view else None) for v in ("list", "grid")],
+                     cls="seg", role="group", aria_label="View")
         title = rel.rsplit("/", 1)[-1] if rel else ("Home folder" if source == "main" else source)
-        return layout(title, crumbs(source, rel), H1(title),
-                      Ul(*others) if (others and not rel and source == "main") else "", listing)
+        others = [Li(A(f"Source: {s}", href="/browse/" + qk(s + ":"))) for s in cfg.sources if s != "main"]
+        folders = Ul(*[Li(A(Img(src="/icon/folder.svg", alt=""), Span(d),
+                            href="/browse/" + qk(make_key(source, f"{rel}/{d}" if rel else d)), title=d))
+                       for d in dirs], cls="folders")
+        if view == "grid":
+            files = Ul(*[card(r) for r in rows], cls="grid files")
+        else:
+            files = Ul(*[file_row(r) for r in rows], cls="rows")
+        page = layout(title, crumbs(source, rel), Div(H1(title), toggle, cls="titlebar"),
+                      Ul(*others) if (others and not rel and source == "main") else "",
+                      Section(H2(f"Folders ({len(dirs)})"), folders) if dirs else "",
+                      Section(H2(f"Files ({len(rows)})"), files) if rows else "",
+                      P("This folder is empty.", cls="mut") if not (dirs or rows) else "")
+        if asked in ("grid", "list"):
+            page = page + (cookie("mn_view", asked, max_age=365 * 24 * 3600, path="/"),)
+        return page
 
     def neighbours(row, in_key: str):
         """(prev, next, suffix) within a collection (?in=) or else the item's folder."""
