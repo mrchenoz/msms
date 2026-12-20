@@ -6,6 +6,7 @@ import importlib.util
 import os
 import re
 import shutil
+import time
 import sys
 from pathlib import Path
 
@@ -765,3 +766,101 @@ def test_list_view_type_column(client):
     html = client.get("/browse/", params={"q": "", "sort": "type-asc"}).text
     assert '<option value="type-asc" selected>' in html
     assert ">Picture<" in client.get("/search").text  # friendly names on the search page too
+
+
+# ---------------------------------------------------------------- tools: quick collections, media info
+
+def age(lib_root, rel, days):
+    t = time.time() - days * 86400
+    os.utime(lib_root / rel, (t, t))
+
+
+def test_collection_query_days_name_sort(lib_root):
+    age(lib_root, "photos/uluru.webp", 3)
+    age(lib_root, "photos/blue-mountains.png", 10)
+    age(lib_root, "photos/sunset.jpg", 40)
+    (lib_root / "collections" / "recent.md").write_text(
+        "---\ntype: collection\nquery: {kind: image, days: 14, sort: date-desc}\n---\n")
+    (lib_root / "collections" / "named.md").write_text(
+        "---\ntype: collection\nquery: {name: 'bondi -zzz', sort: name-asc}\n---\n")
+    lib = app_mod.Library(app_mod.load_config(lib_root))
+    lib.scan()
+    rec = [app_mod.row_key(r) for r, _ in lib.collection_members(lib.item("collections/recent.md"))]
+    assert rec == ["photos/uluru.webp", "photos/blue-mountains.png"]            # newest first, 40-day-old left out
+    named = [app_mod.row_key(r) for r, _ in lib.collection_members(lib.item("collections/named.md"))]
+    assert named == ["clips/bondi-beach.mp4"]
+
+
+def test_tools_create_recent_and_named_collections(client, lib_root):
+    assert ">Tools<" in client.get("/").text and "Recent files collection" in client.get("/tools").text
+    r = client.post("/tools/collection", data={"mode": "recent", "days": "7", "kind": "media"}, follow_redirects=False)
+    assert r.headers["location"] == "/collection/collections/last-7-days.md"
+    text = (lib_root / "collections" / "last-7-days.md").read_text()
+    assert "type: collection" in text and "days: 7" in text and "sort: date-desc" in text and "- video" in text
+    r = client.post("/tools/collection", data={"mode": "recent", "days": "7", "kind": "media"}, follow_redirects=False)
+    assert "already+exists" in r.headers["location"]                            # no duplicate
+    assert not (lib_root / "collections" / "last-7-days-2.md").exists()
+    r = client.post("/tools/collection", data={"mode": "recent", "days": "custom", "custom_days": "45", "kind": "video"},
+                    follow_redirects=False)
+    assert "last-45-days-videos" in r.headers["location"]
+    r = client.post("/tools/collection", data={"mode": "named", "name": "Bondi", "kind": "", "title": ""},
+                    follow_redirects=False)
+    html = client.get(r.headers["location"]).text
+    assert "Bondi beach day" in html and "Sunset" not in html
+    for bad in [{"mode": "recent", "days": "custom", "custom_days": "0"}, {"mode": "named", "name": "-only"}]:
+        assert "err=" in client.post("/tools/collection", data=bad, follow_redirects=False).headers["location"]
+    assert client.post("/tools/collection", data={"mode": "named", "name": "x"},
+                       headers={"Origin": "https://evil.example"}).status_code == 403
+
+
+def test_media_info_extraction(client, lib_root):
+    lib = client.app.state.lib
+    assert lib.info_counts()[0] == 0
+    lib.extract_media_info()  # what the background thread runs
+    assert lib.media_info(lib.item("photos/sunset.jpg"))["width"] == 800
+    assert lib.media_info(lib.item("photos/sunset.jpg"))["height"] == 500
+    if lib.ffprobe:
+        v = lib.media_info(lib.item("clips/bondi-beach.mp4"))
+        assert (v["width"], v["height"], v["codec"]) == (320, 180, "h264") and 5.5 < v["duration"] < 6.5
+        a = lib.media_info(lib.item("audio/kookaburra-tone.mp3"))
+        assert a["width"] is None and 3.5 < a["duration"] < 4.5
+        html = client.get("/item/clips/bondi-beach.mp4").text
+        assert "320×180" in html and "180p" in html and "0:06" in html
+        assert "MP4 · 180p" in client.get("/browse/clips").text
+        have, total = lib.info_counts()
+        assert have == total
+    assert "800×500" in client.get("/item/photos/sunset.jpg").text
+    # a changed file counts as missing again; a renamed one keeps its info
+    os.utime(lib_root / "photos" / "uluru.webp", (1, 1))
+    lib.scan()
+    assert lib.media_info(lib.item("photos/uluru.webp")) is None
+    client.post("/api/manage", data={"op": "rename", "sel": "photos/sunset.jpg", "name": "harbour", "back": "/"})
+    assert lib.media_info(lib.item("photos/harbour.jpg"))["width"] == 800
+
+
+def test_media_info_without_ffprobe(lib_root, monkeypatch):
+    monkeypatch.setattr(app_mod.shutil, "which", lambda name: None)
+    c = TestClient(app_mod.create_app(lib_root))
+    lib = c.app.state.lib
+    lib.extract_media_info()
+    assert lib.media_info(lib.item("photos/uluru.webp"))["width"] == 400
+    assert lib.media_info(lib.item("clips/bondi-beach.mp4")) is None
+    assert "ffprobe wasn" in c.get("/tools").text
+
+
+def test_media_info_job_runs_in_background(client):
+    r = client.post("/tools/media-info/start", headers={"HX-Request": "true"})
+    assert 'id="infostatus"' in r.text
+    lib = client.app.state.lib
+    for _ in range(100):
+        if not lib.info_job["running"]:
+            break
+        time.sleep(0.05)
+    assert lib.info_job["done"] == lib.info_job["total"] > 0
+    assert "media files have resolution info" in client.get("/tools/media-info/status").text
+
+
+def test_res_and_duration_labels():
+    assert app_mod.res_label(3840, 2160) == "4K" and app_mod.res_label(1080, 1920) == "1080p"
+    assert app_mod.res_label(1280, 720) == "720p" and app_mod.res_label(None, 5) == ""
+    assert app_mod.duration_label(6.2) == "0:06" and app_mod.duration_label(3725) == "1:02:05"

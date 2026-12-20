@@ -38,7 +38,7 @@ from urllib.parse import quote, urlencode, urlparse
 
 import frontmatter
 import yaml
-from fasthtml.common import (A, Button, Datalist, Details, Dialog, Kbd, Summary, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
+from fasthtml.common import (A, Button, Datalist, Details, Dialog, Kbd, Progress, Summary, Fieldset, Label, Legend, cookie, Div, Figure, Form, H1, H2, Header, Img, Input, Li, Link,
                              Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
                              Span, Style, Title, Ul, FastHTML)
 from markdown_it import MarkdownIt
@@ -609,6 +609,8 @@ CREATE TABLE IF NOT EXISTS links(src_id INTEGER NOT NULL, dst_relpath TEXT NOT N
 CREATE INDEX IF NOT EXISTS links_src ON links(src_id);
 CREATE INDEX IF NOT EXISTS links_dst ON links(dst_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(title, body, relpath);
+CREATE TABLE IF NOT EXISTS media_info(source TEXT NOT NULL, relpath TEXT NOT NULL, sig TEXT NOT NULL,
+  width INTEGER, height INTEGER, duration REAL, codec TEXT, PRIMARY KEY(source, relpath));
 """
 
 
@@ -635,6 +637,8 @@ class Library:
         self.thumb_dir.mkdir(exist_ok=True)
         self.db_path = cfg.data_dir / "index.db"
         self.ffmpeg = shutil.which("ffmpeg")
+        self.ffprobe = shutil.which("ffprobe")
+        self.info_job: dict = {"running": False, "done": 0, "total": 0, "failed": 0, "stop": False}
         self._local = threading.local()
         self._scan_lock = threading.Lock()
         self._write_lock = threading.Lock()
@@ -851,6 +855,69 @@ class Library:
             c.executemany("UPDATE links SET dst_id=? WHERE rowid=?", updates)
         self.resolver = res
 
+    # -- media info (resolution, duration, codec)
+
+    def media_info(self, row) -> dict | None:
+        """Stored info for an item, only if the file hasn't changed since it was read (SQLite builds the sig)."""
+        r = self.conn().execute(
+            "SELECT m.* FROM media_info m JOIN items i ON m.source=i.source AND m.relpath=i.relpath"
+            " AND m.sig = i.size || ':' || i.mtime WHERE i.source=? AND i.relpath=?",
+            (row["source"], row["relpath"])).fetchone()
+        return dict(r) if r else None
+
+    def info_counts(self) -> tuple[int, int]:
+        c = self.conn()
+        total = c.execute("SELECT COUNT(*) FROM items WHERE kind IN ('video','image','audio')").fetchone()[0]
+        have = c.execute("SELECT COUNT(*) FROM items i JOIN media_info m ON m.source=i.source AND m.relpath=i.relpath"
+                         " AND m.sig = i.size || ':' || i.mtime WHERE i.kind IN ('video','image','audio')").fetchone()[0]
+        return have, total
+
+    def start_info_job(self) -> bool:
+        """Read resolution and duration for media that has none yet, in a background thread."""
+        if self.info_job["running"]:
+            return False
+        self.info_job.update(running=True, done=0, total=0, failed=0, stop=False)
+        threading.Thread(target=self.extract_media_info, daemon=True, name="media-info").start()
+        return True
+
+    def extract_media_info(self):
+        job = self.info_job
+        job["running"] = True
+        try:
+            c = self.conn()
+            todo = [dict(r) for r in c.execute(
+                "SELECT i.source, i.relpath, i.kind, i.size || ':' || i.mtime AS msig FROM items i LEFT JOIN media_info m"
+                " ON m.source=i.source AND m.relpath=i.relpath WHERE i.kind IN ('video','image','audio')"
+                " AND (m.sig IS NULL OR m.sig != i.size || ':' || i.mtime) ORDER BY i.mtime DESC")]
+            if not self.ffprobe:
+                todo = [r for r in todo if r["kind"] == "image"]
+            job["total"], batch = len(todo), []
+            for r in todo:
+                if job["stop"]:
+                    break
+                sp = safe_path(self.cfg, make_key(r["source"], r["relpath"]))
+                info = None
+                if sp:
+                    try:
+                        info = probe_image(sp[2]) if r["kind"] == "image" else probe_av(self.ffprobe, sp[2])
+                    except Exception:
+                        info = None
+                if info is None:
+                    job["failed"] += 1
+                    info = {}
+                batch.append((r["source"], r["relpath"], r["msig"], info.get("width"), info.get("height"),
+                              info.get("duration"), info.get("codec")))
+                job["done"] += 1
+                if len(batch) >= 25:
+                    with c:
+                        c.executemany("INSERT OR REPLACE INTO media_info VALUES (?,?,?,?,?,?,?)", batch)
+                    batch = []
+            if batch:
+                with c:
+                    c.executemany("INSERT OR REPLACE INTO media_info VALUES (?,?,?,?,?,?,?)", batch)
+        finally:
+            job["running"] = False
+
     # -- manage: rename, move, trash
 
     def _writable_target(self, key: str, is_dir: bool) -> tuple[str, str, Path]:
@@ -1038,6 +1105,11 @@ class Library:
             notes, cols = self._link_edits(mapping)
             self._do_moves(moves)
             self._apply_link_edits(notes, cols, mapping)
+            with self.conn() as c:  # extracted media info follows the file
+                for old, new in mapping.items():
+                    (os_, orel), (ns, nrel) = split_key(self.cfg, old), split_key(self.cfg, new)
+                    c.execute("UPDATE OR REPLACE media_info SET source=?, relpath=? WHERE source=? AND relpath=?",
+                              (ns, nrel, os_, orel))
         if any(is_dir for _, is_dir in entries):
             self.scan()
         else:
@@ -1171,7 +1243,7 @@ class Library:
             edit_frontmatter(self.cfg.sources[col["source"]].path / col["relpath"], change)
             self.refresh([own])
 
-    def create_collection(self, name: str) -> str:
+    def create_collection(self, name: str, query: dict | None = None, body: str = "") -> str:
         name = re.sub(r"\s+", " ", str(name)).strip()[:80]
         if not name:
             raise WriteError("Give the new collection a name.")
@@ -1181,8 +1253,10 @@ class Library:
             while (self.cfg.root / rel).exists():
                 n += 1
                 rel = f"collections/{base}-{n}.md"
-            atomic_write(self.cfg.root / rel, "---\n" + yaml.safe_dump(
-                {"title": name, "type": "collection", "items": []}, sort_keys=False, allow_unicode=True) + "---\n")
+            meta = {"title": name, "type": "collection"}
+            meta.update({"query": query} if query else {"items": []})
+            atomic_write(self.cfg.root / rel, "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+                         + "---\n" + body)
             self.refresh([rel])
         return rel
 
@@ -1244,8 +1318,25 @@ class Library:
             tags = norm_tags(q.get("tags"))
             kinds = q.get("kind") or []
             kinds = [str(k).lower() for k in (kinds if isinstance(kinds, list) else [kinds])]
-            if tags or kinds:
-                for r in self.query(tags, kinds):
+            name = str(q.get("name") or "").strip()
+            try:
+                days = float(q["days"]) if q.get("days") not in (None, "") else None
+            except (TypeError, ValueError):
+                days = None
+            if tags or kinds or name or days is not None:
+                since = time.time() - days * 86400 if days is not None else None
+                hits = [r for r in self.query(tags, kinds)
+                        if r["kind"] != "collection"
+                        and (not name or text_matches(name, basename(r), r["title"]))
+                        and (since is None or (r["mtime"] or 0) >= since)]
+                sort = q.get("sort") if q.get("sort") in SORTS else ""
+                if sort:
+                    hits = [dict(r) for r in hits]
+                    if sort.startswith("tags"):
+                        for h in hits:
+                            h["tags"] = self.tags_of(h["id"])
+                    hits = sort_rows(hits, sort)
+                for r in hits:
                     if r["id"] not in seen:
                         seen.add(r["id"])
                         out.append((r["id"], r["title"]))
@@ -1314,6 +1405,67 @@ def make_image_thumb(src: Path, dst: Path):
             bg.paste(im, mask=im.split()[-1])
             im = bg
         im.save(dst, "JPEG", quality=80)
+
+
+def probe_image(path: Path) -> dict:
+    """Width and height from the file header, swapped if EXIF says the photo is turned on its side."""
+    from PIL import Image
+    with Image.open(path) as im:
+        w, h = im.size
+        try:
+            if im.getexif().get(274) in (5, 6, 7, 8):
+                w, h = h, w
+        except Exception:
+            pass
+        return {"width": w, "height": h, "codec": (im.format or "").lower() or None}
+
+
+def probe_av(ffprobe: str, path: Path) -> dict | None:
+    """Width, height, duration and codec via ffprobe; None if it can't read the file."""
+    out = subprocess.run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+                         capture_output=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
+    if out.returncode != 0:
+        return None
+    data = json.loads(out.stdout or b"{}")
+    streams = data.get("streams") or []
+    v = next((st for st in streams if st.get("codec_type") == "video"
+              and not (st.get("disposition") or {}).get("attached_pic")), None)
+    a = next((st for st in streams if st.get("codec_type") == "audio"), None)
+    info: dict = {}
+    try:
+        info["duration"] = round(float((data.get("format") or {}).get("duration")), 2)
+    except (TypeError, ValueError):
+        pass
+    if v:
+        w, h = v.get("width"), v.get("height")
+        rot = (v.get("tags") or {}).get("rotate") or next(
+            (sd.get("rotation") for sd in v.get("side_data_list") or [] if "rotation" in sd), 0)
+        try:
+            if w and h and abs(int(float(rot))) % 180 == 90:
+                w, h = h, w
+        except (TypeError, ValueError):
+            pass
+        info.update(width=w, height=h, codec=v.get("codec_name"))
+    elif a:
+        info["codec"] = a.get("codec_name")
+    return info
+
+
+def res_label(width, height) -> str:
+    """4K, 1080p, 720p … from the shorter side, so portrait phone videos read the same."""
+    if not width or not height:
+        return ""
+    short = min(width, height)
+    return "4K" if short >= 2000 else "1440p" if short >= 1400 else f"{short}p"
+
+
+def duration_label(sec) -> str:
+    if not sec:
+        return ""
+    sec = int(round(sec))
+    h, rest = divmod(sec, 3600)
+    m, s_ = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s_:02d}" if h else f"{m}:{s_:02d}"
 
 
 def make_video_thumb(ffmpeg: str, src: Path, dst: Path):
@@ -1446,6 +1598,7 @@ details.manage summary{cursor:pointer;font-weight:600}
 .rows.picking li{display:grid;grid-template-columns:2.4rem minmax(0,1fr);align-items:center}
 .folders.picking li{display:flex;align-items:center;gap:.2rem}.folders.picking li a{flex:1}
 li:has(input.pick:checked) > a{background:color-mix(in srgb,var(--acc) 12%,var(--card))}
+progress{width:min(30rem,100%);height:.8rem}
 .mut,small{color:var(--mut)}.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem .15rem;margin:.2rem 0 .8rem;font-size:1.05rem;line-height:1.3}
 .crumbs a,.crumbs .cur{display:inline-flex;align-items:center;min-height:2.5rem;padding:.35rem .75rem;border-radius:8px;overflow-wrap:anywhere}
 .crumbs a{color:var(--acc);font-weight:500}.crumbs a:hover{background:var(--card);text-decoration:none;box-shadow:inset 0 0 0 1px var(--bd)}
@@ -1570,7 +1723,7 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         return (Title(f"{title} · {cfg.title}"),
                 Header(Div(A(cfg.title, href="/", cls="brand"),
                        Nav(A("Browse", href="/browse/"), A("Tags", href="/tags"), A("Collections", href="/collections"),
-                           A("Settings", href="/settings")),
+                           A("Tools", href="/tools"), A("Settings", href="/settings")),
                        A("Search ", Kbd("/"), href="/search", cls="searchbtn", id="searchbtn",
                          aria_label="Search everything (shortcut /)", aria_haspopup="dialog") if header_search else "",
                            cls="hwrap")),
@@ -1894,7 +2047,13 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         return Li(pick("sel", key, name) if picking else "",
                   A(Div(thumb(row), cls="th"),
                     Span(row["title"], Small(" · ".join(sub), cls="sub") if sub else "", cls="name"),
-                    Span(TYPE_LABEL.get(row["kind"], row["kind"]), Small(" " + file_format(row)) if file_format(row) else "",
+                    Span(TYPE_LABEL.get(row["kind"], row["kind"]),
+                         Small(" " + " · ".join(x for x in (file_format(row),
+                                                            res_label(row.get("m_width"), row.get("m_height"))
+                                                            if row["kind"] == "video" else "",
+                                                            duration_label(row.get("m_duration"))
+                                                            if row["kind"] == "audio" else "") if x))
+                         if file_format(row) else "",
                          cls="ty", title=f"{TYPE_LABEL.get(row['kind'], row['kind'])}, {file_format(row) or 'no'} file"),
                     Span(" ".join("#" + t for t in row["tags"]), cls="tg"),
                     Span(human_size(row["size"] or 0) if row["kind"] in MEDIA_KINDS else "", cls="num meta"),
@@ -1935,8 +2094,10 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
             cls="managebar" if keys is None else "manage1")
 
     def browse_rows(source: str, rel: str, recursive: bool) -> list[dict]:
-        sql = ("SELECT i.*, (SELECT group_concat(tag, char(31)) FROM tags t WHERE t.item_id=i.id) AS tagstr"
-               " FROM items i WHERE i.source=?")
+        sql = ("SELECT i.*, (SELECT group_concat(tag, char(31)) FROM tags t WHERE t.item_id=i.id) AS tagstr,"
+               " m.width AS m_width, m.height AS m_height, m.duration AS m_duration FROM items i"
+               " LEFT JOIN media_info m ON m.source=i.source AND m.relpath=i.relpath AND m.sig = i.size || ':' || i.mtime"
+               " WHERE i.source=?")
         args: list = [source]
         if not recursive:
             sql += " AND i.dir=?"
@@ -2068,6 +2229,126 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         if asked_sort in SORTS:
             page += (cookie("mn_sort", asked_sort, max_age=year),)
         return page
+
+    # -- tools
+
+    def info_status():
+        have, total = lib.info_counts()
+        job = lib.info_job
+        tools_missing = "" if lib.ffprobe else "ffprobe wasn't found, so only pictures can be read. Install ffmpeg to read videos and audio."
+        if job["running"]:
+            pct = int(100 * job["done"] / job["total"]) if job["total"] else 0
+            body = Div(P(f"Reading… {job['done']} of {job['total']} ({pct}%)"),
+                       Progress(value=str(job["done"]), max=str(job["total"] or 1)),
+                       Form(Button("Stop", cls="btn", type="submit"), method="post", action="/tools/media-info/stop"),
+                       hx_get="/tools/media-info/status", hx_trigger="every 2s", hx_swap="outerHTML", id="infostatus")
+            return body
+        msg = f"{have} of {total} media files have resolution info."
+        if job["total"]:
+            msg += f" Last run read {job['done']} file{'s' if job['done'] != 1 else ''}" + \
+                (f"; {job['failed']} couldn't be read." if job["failed"] else ".")
+        return Div(P(msg), P(tools_missing, cls="err") if tools_missing else "",
+                   Form(Button("Read media info" if have < total else "Check again", cls="btn", type="submit"),
+                        method="post", action="/tools/media-info/start", hx_post="/tools/media-info/start",
+                        hx_target="#infostatus", hx_swap="outerHTML"),
+                   id="infostatus")
+
+    def type_select(name="kind"):
+        return Select(Option("Videos, pictures and audio", value="media"),
+                      *[Option(TYPE_LABEL[k] + "s" if k != "audio" else "Audio", value=k)
+                        for k in ("video", "image", "audio", "page")], Option("Everything", value=""),
+                      name=name, aria_label="Types")
+
+    @get("/tools")
+    def tools(req):
+        recent = Form(
+            P("Files modified in the last few days. The collection updates itself, so it always shows the latest.",
+              cls="mut"),
+            Div(*[Button(f"Last {d} days", cls="btn", type="submit", name="days", value=str(d)) for d in (7, 14, 30)],
+                cls="row"),
+            Div(Label("Or the last ", Input(type="number", name="custom_days", min="1", max="3650", step="1",
+                                            style="width:5rem"), " days", cls="inline"),
+                type_select(), Button("Create", cls="btn", type="submit", name="days", value="custom"), cls="row"),
+            Input(type="hidden", name="mode", value="recent"),
+            method="post", action="/tools/collection", cls="form")
+        named = Form(
+            P("Files whose name contains some words, such as a person or place. Put - before a word to exclude it.",
+              cls="mut"),
+            Div(Input(name="name", placeholder="e.g. emma  or  bondi -draft", required=True, maxlength=100,
+                      aria_label="Name contains", style="flex:1 1 14rem"),
+                type_select(), cls="row"),
+            Div(Input(name="title", placeholder="Collection title (optional)", maxlength=80, aria_label="Title",
+                      style="flex:1 1 14rem"),
+                Button("Create collection", cls="btn", type="submit"), cls="row"),
+            Input(type="hidden", name="mode", value="named"),
+            method="post", action="/tools/collection", cls="form")
+        return layout("Tools", H1("Tools"), flash_of(req),
+                      H2("Recent files collection"), recent,
+                      H2("Name collection"), named,
+                      P("New collections go in ", Span("collections/", style="font-family:monospace"),
+                        " as ordinary notes with a ", Span("query:", style="font-family:monospace"),
+                        ". Open one in Obsidian to change it, or delete it like any other file.", cls="mut"),
+                      H2("Media info"),
+                      P("Reads each picture's size, and each video's resolution, length and codec, so they show on "
+                        "file pages and in List view. Stored in .media-notes/index.db; files are only read again "
+                        "after they change.", cls="mut"),
+                      info_status())
+
+    @app.route("/tools/collection", methods=["POST"])
+    async def tools_collection(req):
+        if bad := cross_site(req):
+            return bad
+        form = await req.form()
+        kind = str(form.get("kind", "media"))
+        kinds = list(MEDIA_KINDS) if kind == "media" else [kind] if kind in ALL_KINDS else []
+        what = {"video": "videos", "image": "pictures", "audio": "audio", "page": "docs"}.get(kind, "")
+        query: dict = {"kind": kinds} if kinds else {}
+        try:
+            if form.get("mode") == "recent":
+                days_raw = form.get("custom_days") if form.get("days") == "custom" else form.get("days")
+                try:
+                    days = int(str(days_raw))
+                    assert 1 <= days <= 3650
+                except (TypeError, ValueError, AssertionError):
+                    raise WriteError("Enter a number of days from 1 to 3650.")
+                query.update(days=days, sort="date-desc")
+                title = f"Last {days} days" + (f" ({what})" if what and kind != "media" else "")
+                body = f"Everything modified in the last {days} days, newest first. Updates itself.\n"
+            elif form.get("mode") == "named":
+                name = re.sub(r"\s+", " ", str(form.get("name", ""))).strip()[:100]
+                if not any(not w.startswith("-") for w in name.split()):
+                    raise WriteError("Type at least one word the names should contain.")
+                query.update(name=name, sort="name-asc")
+                title = str(form.get("title") or "").strip() or f"Named “{name}”"
+                body = f"Files whose name contains: {name}. Updates itself.\n"
+            else:
+                raise WriteError("Unknown tool.")
+            for col in lib.query(kinds=["collection"]):  # same query already exists: open it, don't duplicate
+                if json.loads(col["meta_json"] or "{}").get("query") == query:
+                    return RedirectResponse(with_params(href_for(row_key(col), "collection"),
+                                                        msg="That collection already exists."), status_code=303)
+            key = await asyncio.to_thread(lib.create_collection, title, query, body)
+        except WriteError as e:
+            return RedirectResponse(with_params("/tools", err=str(e)), status_code=303)
+        return RedirectResponse(href_for(key, "collection"), status_code=303)
+
+    @app.route("/tools/media-info/{op}", methods=["POST"])
+    def tools_media_info(req, op: str):
+        if bad := cross_site(req):
+            return bad
+        if op == "start":
+            lib.start_info_job()
+        elif op == "stop":
+            lib.info_job["stop"] = True
+        else:
+            return not_found()
+        if req.headers.get("HX-Request"):
+            return info_status()
+        return RedirectResponse("/tools", status_code=303)
+
+    @get("/tools/media-info/status")
+    def tools_media_info_status():
+        return info_status()
 
     # -- settings
 
@@ -2233,6 +2514,11 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         prev, nxt, suffix = neighbours(row, in_key)
         meta = json.loads(row["meta_json"] or "{}")
         facts = [f"{human_size(row['size'])}", time.strftime("%Y-%m-%d", time.localtime(row["mtime"]))]
+        mi = lib.media_info(row)
+        if mi:
+            facts = [x for x in (f"{mi['width']}×{mi['height']}" if mi.get("width") else "",
+                                 res_label(mi.get("width"), mi.get("height")) if row["kind"] == "video" else "",
+                                 duration_label(mi.get("duration")), (mi.get("codec") or "").upper()) if x] + facts
         if meta.get("date"):
             facts.insert(0, f"date {meta['date']}")
         if meta.get("rating"):

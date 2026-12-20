@@ -137,6 +137,7 @@ Optional description.
 
 - `items` is a hand-picked, ordered list.
 - `query` adds everything matching all listed tags and the optional `kind`.
+- Added after v0: `query` also takes `name` (words that must appear in the filename, `-word` to exclude), `days` (modified within N days) and `sort` (for example `date-desc`). `kind` may be a list. Query results never include other collections.
 
 ### 6.5 Links and embeds
 
@@ -155,6 +156,8 @@ items(id, source, relpath, kind, title, size, mtime, sidecar_relpath, body, meta
 tags(item_id, tag)
 links(src_id, dst_relpath, dst_id, is_embed)
 items_fts(title, body, relpath)   -- FTS5
+media_info(source, relpath, sig, width, height, duration, codec)
+  -- added after v0; sig = size:mtime, so stale rows are ignored and re-read
 ```
 
 - On start: walk all sources, upsert rows where `mtime` or `size` changed, delete rows for missing files.
@@ -202,6 +205,7 @@ UI requirements:
 - Keyboard: `/` focuses search, arrow keys move between items in a grid or collection.
 - Folder pages (added after v0): list view by default with List/Grid toggle; folders as a compact grid above files; a "Filter by name" box and a sort menu (name, modified date, size, tags; both directions); clickable column headings in list view. View and sort are remembered in cookies.
 - `/settings` (added after v0): saved filters (name words with `-word` exclusions, kinds, tags, size range, modified within N days, include subfolders, sort) shown as one-click buttons on folder pages, plus default view and sort. Stored in `.media-notes/settings.yaml`, written atomically. One file for the whole library, not one per folder, so media folders stay clean.
+- `/tools` (added after v0): create "Last N days" and name collections as `query` notes; read media info (Pillow for pictures, `ffprobe` for video and audio) in a background job with progress, shown in list view and on item pages. Media info is cached in `index.db`, never written beside the media.
 - Light and dark theme following the system setting.
 - Video player is the native `<video controls>` element. Load `.vtt` subtitles sitting beside the file if present.
 

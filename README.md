@@ -219,6 +219,32 @@ Each folder page has a **Filter by name** box and a **sort** menu at the top, ab
 
 Settings also sets the default view and sort. Everything is saved in one file, `.media-notes/settings.yaml` in your media folder, written safely so it's never half-saved. It's plain YAML, so you can edit it by hand while the app is stopped. Back it up with your media if you care about your filters; deleting `.media-notes/` resets them.
 
+## Tools
+
+**Tools** (top menu) has a few one-click helpers.
+
+- **Recent files collection**: *Last 7 days*, *Last 14 days*, *Last 30 days*, or any number of days, for videos, pictures and audio (or one type, or everything). It uses each file's modified date, newest first.
+- **Name collection**: every file whose name contains some words, such as a person or a place (`emma`, or `bondi -draft` to leave drafts out). Sorted by name.
+- **Media info**: reads each picture's size and each video's resolution, length and codec. List view then shows `MP4 · 1080p` in the Type column, and file pages show `1920×1080 · 1080p · 2:14 · h264`. Click **Read media info**; it runs in the background with a progress bar, and you can keep browsing. Only new or changed files are read next time, and the info follows files you rename or move.
+
+New collections are ordinary notes in `collections/` with a `query:`, so they update themselves as files come and go. Open one in Obsidian to tweak it, or delete it like any other file. Making the same collection twice takes you to the existing one.
+
+```markdown
+---
+title: Last 7 days
+type: collection
+query:
+  kind: [video, image, audio]
+  days: 7
+  sort: date-desc
+---
+```
+
+Collection `query:` keys: `tags`, `kind` (one or a list), `name` (words, `-word` to exclude), `days` (modified within) and `sort` (`name-asc`, `date-desc`, `size-desc` and so on).
+
+> [!note] Where media info lives
+> Media info is kept in `.media-notes/index.db`, not in your media folders. Video and audio need `ffprobe`, which comes with `ffmpeg` (`sudo apt install ffmpeg`). Without it only pictures are read. If you delete `.media-notes/`, run **Read media info** again.
+
 ## Keyboard
 
 - `/` (or `Ctrl+K`, `⌘K` on a Mac) opens search in the middle of the screen, from any page. Results appear as you type; `↑` `↓` pick one, `Enter` opens it, and `Enter` with nothing picked opens the full search page with kind and tag filters. `Esc` closes it. On a phone, tap **Search** in the top bar.
