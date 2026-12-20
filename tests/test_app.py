@@ -455,3 +455,13 @@ def test_search_palette(client):
     assert "No results." in client.get("/search", params={"q": "zzzqqq"}, headers=hx).text
     assert "Type to search" in client.get("/search", params={"q": ""}, headers=hx).text
     assert re.search(r'<input[^>]*id="q"', client.get("/search").text)  # the full page keeps its own box
+
+
+def test_breadcrumb_sits_above_folders_and_files(lib_root):
+    (lib_root / "photos" / "2026 Cairns").mkdir()
+    html = TestClient(app_mod.create_app(lib_root)).get("/browse/photos").text
+    nav = html.index('aria-label="Folder path"')
+    assert html.index('id="filter"') < nav < html.index("Folders (1)") < html.index("Files (3)")
+    assert 'href="/browse/"' in html[nav:nav + 600] and "↑ Up" in html[nav:nav + 600]
+    assert re.search(r'<span[^>]*aria-current="page"[^>]*>photos</span>', html)  # current folder isn't a link
+    assert "↑ Up" not in TestClient(app_mod.create_app(lib_root)).get("/browse/").text  # nothing above the root

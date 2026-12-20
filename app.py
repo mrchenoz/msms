@@ -925,7 +925,11 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .rows .th img{width:100%;height:100%;object-fit:cover}.rows .th img.icon{width:60%;height:60%;object-fit:contain}
 .rows .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rows .meta{font-size:.8rem;color:var(--mut);white-space:nowrap}
 @media (max-width:620px){.rows .tg,.rows .num,.rows .head .c{display:none}.rows a,.rows .head{grid-template-columns:56px minmax(0,1fr)}}
-.mut,small{color:var(--mut)}.crumbs{font-size:.9rem;margin-bottom:.4rem;overflow-wrap:anywhere}
+.mut,small{color:var(--mut)}.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem .15rem;margin:.2rem 0 .8rem;font-size:1.05rem;line-height:1.3}
+.crumbs a,.crumbs .cur{display:inline-flex;align-items:center;min-height:2.5rem;padding:.35rem .75rem;border-radius:8px;overflow-wrap:anywhere}
+.crumbs a{color:var(--acc);font-weight:500}.crumbs a:hover{background:var(--card);text-decoration:none;box-shadow:inset 0 0 0 1px var(--bd)}
+.crumbs .cur{font-weight:650;color:var(--fg)}.crumbs .sep{color:var(--mut);font-size:1.2rem;padding:0 .1rem}
+.crumbs a.up{border:1px solid var(--bd);background:var(--card);color:var(--fg);margin-right:.4rem}.crumbs a.up:hover{border-color:var(--acc)}
 .tags{display:flex;flex-wrap:wrap;gap:.35rem;padding:0;margin:.4rem 0;list-style:none}
 a.tag{display:inline-block;padding:.05rem .5rem;border-radius:999px;border:1px solid var(--bd);font-size:.85rem;background:var(--card)}
 .cloud a.tag{margin:.15rem}
@@ -1083,15 +1087,21 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         return Section(H2("Backlinks"), grid(rows)) if rows else ""
 
     def crumbs(source: str, rel: str, last_is_file: bool = False):
+        """Breadcrumb as large tap-friendly buttons. The last part is the current page, not a link."""
         parts = rel.split("/") if rel else []
-        root_label = "Home folder" if source == "main" else source
-        out = [A(root_label, href="/browse/" + ("" if source == "main" else qk(source + ":")))]
+        root_href = "/browse/" + ("" if source == "main" else qk(source + ":"))
+        trail = [("Home folder" if source == "main" else source, root_href)]
         for i, p in enumerate(parts):
-            out.append(Span(" / "))
-            sub = "/".join(parts[: i + 1])
-            out.append(Span(p) if (last_is_file and i == len(parts) - 1)
-                       else A(p, href="/browse/" + qk(make_key(source, sub))))
-        return Div(*out, cls="crumbs")
+            trail.append((p, "/browse/" + qk(make_key(source, "/".join(parts[: i + 1])))))
+        out = []
+        if len(trail) > 1:
+            out.append(A("↑ Up", href=trail[-2][1], cls="up", title="Up one level"))
+        for i, (label, href) in enumerate(trail):
+            if i:
+                out.append(Span("›", cls="sep", aria_hidden="true"))
+            last = i == len(trail) - 1
+            out.append(Span(label, cls="cur", aria_current="page") if last else A(label, href=href))
+        return Nav(*out, cls="crumbs", aria_label="Folder path")
 
     # -- routes
 
@@ -1254,13 +1264,14 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
         filtered = bool(q or flt)
         listing = Div(
             Div(chips, toggle, cls="bar"),
+            crumbs(source, rel),
             Section(H2(f"Folders ({len(dirs)})"), folders) if dirs else "",
             Section(H2(f"Files ({total})" + (" matching" if filtered else "") +
                        (" in this folder and below" if recursive else "")),
                     P(f"Showing the first {MAX_ROWS}.", cls="mut") if total > MAX_ROWS else "", files) if rows else "",
             P("Nothing matches." if filtered else "This folder is empty.", cls="mut") if not (dirs or rows) else "",
             id="listing")
-        page = layout(title, crumbs(source, rel), H1(title),
+        page = layout(title, H1(title),
                       Ul(*others) if (others and not rel and source == "main") else "", tools, listing)
         year = 365 * 24 * 3600
         if asked_view in ("grid", "list"):
