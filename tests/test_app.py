@@ -926,3 +926,76 @@ def test_watcher_picks_up_new_files(lib_root):
         assert lib.watch["state"] == "watching"
     finally:
         lib.stop_watcher()
+
+
+# ---------------------------------------------------------------- triggers
+
+def test_reindex_scopes(lib_root):
+    lib = app_mod.Library(app_mod.load_config(lib_root))
+    lib.scan()
+    shutil.copy(lib_root / "photos/uluru.webp", lib_root / "photos/kata-tjuta.webp")
+    shutil.copy(lib_root / "photos/uluru.webp", lib_root / "notes/rock.webp")
+    # a folder scope only looks inside that folder
+    r = lib.reindex("photos")
+    assert r["added"] == 1 and r["removed"] == 0 and r["folder"] == "photos"
+    assert lib.item("photos/kata-tjuta.webp") and not lib.item("notes/rock.webp")
+    # a scoped scan never removes items outside its folder
+    assert lib.item("clips/bondi-beach.mp4") and lib.item("notes/trip-plan.md")
+    # one file
+    assert lib.reindex("notes/rock.webp")["added"] == 1 and lib.item("notes/rock.webp")
+    # a removed folder re-indexes the nearest folder above that still exists
+    shutil.rmtree(lib_root / "clips")
+    r = lib.reindex("clips/bondi-beach.mp4")
+    assert r["folder"] == "" and r["removed"] >= 3 and not lib.item("clips/bondi-beach.mp4")
+    # everything
+    (lib_root / "audio/kookaburra-tone.mp3").unlink()
+    assert lib.reindex("")["removed"] == 1
+    with pytest.raises(app_mod.WriteError):
+        lib.reindex("../etc")
+    with pytest.raises(app_mod.WriteError):
+        lib.reindex(".media-notes")
+
+
+def test_reindex_endpoint(client, lib_root):
+    shutil.copy(lib_root / "photos/uluru.webp", lib_root / "photos/kata-tjuta.webp")
+    r = client.post("/api/reindex?path=photos")
+    assert r.status_code == 200 and r.json()["ok"] and r.json()["added"] == 1
+    r = client.post("/api/reindex", data={"path": "photos/kata-tjuta.webp"})
+    assert r.json()["updated"] == 1
+    assert client.post("/api/reindex").json()["folder"] == ""
+    assert client.post("/api/reindex?path=.secret").status_code == 400
+    assert client.get("/api/reindex").status_code in (404, 405)
+    r = client.post("/api/reindex", headers={"Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"})
+    assert r.status_code == 403
+
+
+def test_rescan_timer(lib_root):
+    lib = app_mod.Library(app_mod.load_config(lib_root))
+    lib.scan()
+    lib.start_timer(0.01)  # every 0.6 s
+    try:
+        shutil.copy(lib_root / "photos/uluru.webp", lib_root / "photos/kata-tjuta.webp")
+        for _ in range(40):
+            if lib.item("photos/kata-tjuta.webp"):
+                break
+            time.sleep(0.1)
+        assert lib.item("photos/kata-tjuta.webp") and lib.watch["last"]["mode"] == "timer"
+    finally:
+        lib.stop_watcher()
+
+
+def test_reindex_button_on_folder_pages(client, lib_root):
+    page = client.get("/browse/photos").text
+    assert 'action="/reindex"' in page and 'value="photos"' in page and "Reindex this folder" in page
+    shutil.copy(lib_root / "photos/uluru.webp", lib_root / "photos/kata-tjuta.webp")
+    r = client.post("/reindex", data={"path": "photos"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"].startswith("/browse/photos?msg=")
+    page = client.get(r.headers["location"]).text
+    assert "1 added" in page and "kata-tjuta" in page
+    r = client.post("/reindex", data={"path": "photos"}, follow_redirects=False)
+    assert "already+up+to+date" in r.headers["location"]
+    shutil.rmtree(lib_root / "clips")
+    r = client.post("/reindex", data={"path": "clips"}, follow_redirects=False)
+    assert r.headers["location"].startswith("/browse/?msg=")
+    assert client.post("/reindex", data={"path": "photos"},
+                       headers={"Origin": "http://evil.example"}).status_code == 403

@@ -44,7 +44,7 @@ from fasthtml.common import (A, Button, Datalist, Details, Dialog, Kbd, Progress
                              Main, Meta, Nav, NotStr, Option, P, Script, Section, Select, Small,
                              Span, Style, Title, Ul, FastHTML)
 from markdown_it import MarkdownIt
-from starlette.responses import FileResponse, RedirectResponse, Response
+from starlette.responses import FileResponse, RedirectResponse, Response, JSONResponse
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = ".media-notes"
@@ -662,11 +662,12 @@ class Library:
 
     # -- walking
 
-    def walk(self, src: Source):
+    def walk(self, src: Source, start: str = ""):
+        """Yield (rel, path, stat) for indexable-looking files in a source, or just under `start`."""
         cfg, root = self.cfg, src.path
         root_real = root.resolve()
         seen: set[str] = set()
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=cfg.follow_symlinks):
+        for dirpath, dirnames, filenames in os.walk(root / start if start else root, followlinks=cfg.follow_symlinks):
             d = Path(dirpath)
             real = os.path.realpath(d)
             if real in seen or not Path(real).is_relative_to(root_real):
@@ -704,11 +705,18 @@ class Library:
         finally:
             self._scan_lock.release()
 
-    def _scan(self) -> dict:
+    def _scan(self, scope: tuple[str, str] | None = None) -> dict:
+        """Walk the sources (or one folder, `scope` = (source, reldir)) and update changed rows only."""
         t0 = time.monotonic()
         files: dict[tuple[str, str], tuple[Path, os.stat_result]] = {}
-        for src in self.cfg.sources.values():
-            for rel, path, st in self.walk(src):
+        walks = [(src, "") for src in self.cfg.sources.values()]
+        if scope:
+            walks = [(self.cfg.sources[scope[0]], scope[1])]
+            side = self.cfg.sources["main"].path / SIDECAR_DIR / scope[0] / scope[1]
+            if scope[0] != "main" and side.is_dir():  # an extra source's sidecars live in the main folder
+                walks.append((self.cfg.sources["main"], f"{SIDECAR_DIR}/{scope[0]}" + (f"/{scope[1]}" if scope[1] else "")))
+        for src, start in walks:
+            for rel, path, st in self.walk(src, start):
                 files[(src.name, rel)] = (path, st)
 
         def sidecar_for(source: str, rel: str):
@@ -740,6 +748,11 @@ class Library:
         c = self.conn()
         existing = {(r["source"], r["relpath"]): (r["id"], r["sig"])
                     for r in c.execute("SELECT id, source, relpath, sig FROM items")}
+        if scope and scope[1]:
+            prefix = scope[1] + "/"
+            existing = {k: v for k, v in existing.items() if k[0] == scope[0] and k[1].startswith(prefix)}
+        elif scope:
+            existing = {k: v for k, v in existing.items() if k[0] == scope[0]}
         added = updated = removed = 0
         with c:
             for k, (item_id, _) in existing.items():
@@ -754,9 +767,40 @@ class Library:
                 added += old is None
                 updated += old is not None
         self._resolve_links()
-        self.last_scan = dict(added=added, updated=updated, removed=removed,
-                              total=len(wanted), seconds=round(time.monotonic() - t0, 2))
-        return self.last_scan
+        result = dict(added=added, updated=updated, removed=removed,
+                      total=len(wanted), seconds=round(time.monotonic() - t0, 2))
+        if scope:
+            result.update(total=c.execute("SELECT COUNT(*) FROM items").fetchone()[0], folder=make_key(*scope))
+        else:
+            self.last_scan = result
+        return result
+
+    def reindex(self, key: str = "") -> dict:
+        """Re-index everything, one folder or one file, on request (a script, cron, a sync tool...).
+
+        Waits for any rename, move or scan in progress. A path that no longer exists re-indexes the
+        nearest folder above it that does, which drops what was removed. Raises WriteError for a bad path.
+        """
+        key = key.strip().strip("/")
+        if not key:
+            with self._write_lock, self._scan_lock:
+                return dict(self._scan(), folder="")
+        source, rel = split_key(self.cfg, key)
+        if any(p in (".", "..") or p.startswith(".") for p in rel.split("/") if p):
+            raise WriteError(f"Not a library path: {key}")
+        hit = safe_path(self.cfg, key, want="any") if rel else (source, "", self.cfg.sources[source].path)
+        while hit is None:
+            rel = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            hit = safe_path(self.cfg, make_key(source, rel), want="dir") if rel else \
+                (source, "", self.cfg.sources[source].path)
+        _, rel, path = hit
+        if path.is_dir():
+            with self._write_lock, self._scan_lock:
+                return self._scan((source, rel))
+        before = self.item(key)
+        self.apply_changes([str(path)])
+        return dict(added=int(before is None and self.item(key) is not None), updated=int(before is not None),
+                    removed=0, folder=key)
 
     def _info(self, source: str, rel: str) -> dict | None:
         """What a scan would record for one file, or None if it's gone or isn't an item."""
@@ -871,7 +915,7 @@ class Library:
         indexed once at the end, not file by file; during non-stop changes, at least every minute.
         """
         self.watch["delay"] = delay
-        self.watch["stop"] = stop = threading.Event()
+        stop = self.watch.setdefault("stop", threading.Event())
 
         def run():
             roots = [s.path for s in self.cfg.sources.values() if s.path.is_dir()]
@@ -902,6 +946,21 @@ class Library:
                     print(f"media-notes: rescan failed: {e}", file=sys.stderr)
 
         threading.Thread(target=run, daemon=True, name="watcher").start()
+
+    def start_timer(self, minutes: float):
+        """Re-index everything every so often: for network shares, whose changes inotify can't see."""
+        stop = self.watch.setdefault("stop", threading.Event())
+        self.watch["every"] = minutes
+
+        def run():
+            while not stop.wait(minutes * 60):
+                try:
+                    r = self.reindex()
+                    self.watch["last"] = dict(mode="timer", count=r["added"] + r["updated"] + r["removed"],
+                                              at=time.time())
+                except Exception as e:
+                    print(f"media-notes: timed rescan failed: {e}", file=sys.stderr)
+        threading.Thread(target=run, daemon=True, name="rescan-timer").start()
 
     def stop_watcher(self):
         if self.watch.get("stop"):
@@ -1716,6 +1775,8 @@ progress{width:min(30rem,100%);height:.8rem}
 .crumbs a,.crumbs .cur{display:inline-flex;align-items:center;min-height:2.5rem;padding:.35rem .75rem;border-radius:8px;overflow-wrap:anywhere}
 .crumbs a{color:var(--acc);font-weight:500}.crumbs a:hover{background:var(--card);text-decoration:none;box-shadow:inset 0 0 0 1px var(--bd)}
 .crumbs .cur{font-weight:650;color:var(--fg)}.crumbs .sep{color:var(--mut);font-size:1.2rem;padding:0 .1rem}
+.crumbrow{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:.4rem}.crumbrow .crumbs{flex:1 1 auto}
+.reidx{margin:.2rem 0 .8rem}.reidx .btn{min-height:2.5rem}
 .crumbs a.up{border:1px solid var(--bd);background:var(--card);color:var(--fg);margin-right:.4rem}.crumbs a.up:hover{border-color:var(--acc)}
 .tags{display:flex;flex-wrap:wrap;gap:.35rem;padding:0;margin:.4rem 0;list-style:none}
 a.tag{display:inline-block;padding:.05rem .5rem;border-radius:999px;border:1px solid var(--bd);font-size:.85rem;background:var(--card)}
@@ -1820,13 +1881,16 @@ document.addEventListener('keydown', e => {
 
 # ---------------------------------------------------------------- app
 
-def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_delay: float = 10) -> FastHTML:
+def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_delay: float = 10,
+               rescan_every: float = 0) -> FastHTML:
     cfg = load_config(root)
     lib = Library(cfg)
     if scan:
         lib.scan()
     if watch:
         lib.start_watcher(watch_delay)
+    if rescan_every:
+        lib.start_timer(rescan_every)
     app = FastHTML(default_hdrs=False, sess_cls=None, secret_key="unused", canonical=False, title=cfg.title,
                    hdrs=(Meta(charset="utf-8"), Meta(name="viewport", content="width=device-width, initial-scale=1"),
                          Style(CSS), Script(src="/static/htmx.min.js", defer=True), Script(NotStr(JS))))
@@ -2043,6 +2107,8 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                                id="scan", cls="mut"),
                           Span({"watching": "· watching for changes", "polling": "· rescanning every 10 min"}
                                .get(lib.watch["state"], ""), cls="mut"),
+                          Span(f"· full rescan every {lib.watch['every']:g} min" if lib.watch.get("every") else "",
+                               cls="mut"),
                           Span("· ffmpeg not found: video posters off" if not lib.ffmpeg else "", cls="mut"),
                           cls="row", style="margin:.6rem 0"),
                       H2("Recent"), grid(recent),
@@ -2145,6 +2211,38 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
         if req.headers.get("HX-Request"):
             return Span(msg)
         return RedirectResponse("/", status_code=303)
+
+    @app.route("/api/reindex", methods=["POST"])
+    async def api_reindex(req):
+        """For scripts: `curl -X POST host:8000/api/reindex` (everything) or `...?path=photos/2026`."""
+        if bad := cross_site(req):
+            return bad
+        path = req.query_params.get("path")
+        if path is None and "form" in req.headers.get("content-type", ""):
+            path = (await req.form()).get("path")
+        try:
+            r = await asyncio.to_thread(lib.reindex, str(path or ""))
+        except WriteError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        return JSONResponse({"ok": True, **r})
+
+    @app.route("/reindex", methods=["POST"])
+    async def reindex_folder(req):
+        """The folder page's Reindex button: re-check that folder, then go back to it with a summary."""
+        if bad := cross_site(req):
+            return bad
+        path = str((await req.form()).get("path") or "")
+        back = "/browse/" + qk(path)
+        try:
+            r = await asyncio.to_thread(lib.reindex, path)
+        except WriteError as e:
+            return RedirectResponse(back + "?" + urlencode({"err": str(e)}), status_code=303)
+        n = r["added"] + r["updated"] + r["removed"]
+        msg = (f"Reindexed: {r['added']} added, {r['updated']} updated, {r['removed']} removed." if n
+               else "Reindexed: everything was already up to date.")
+        if r.get("folder", path) != path and lib.item(r.get("folder", "")) is None:
+            back = "/browse/" + qk(r["folder"])  # the folder itself is gone: show the one above
+        return RedirectResponse(back + "?" + urlencode({"msg": msg}), status_code=303)
 
     @get("/browse")
     def browse_root():
@@ -2328,7 +2426,13 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
         filtered = bool(q or flt)
         listing = Div(
             Div(chips, toggle, cls="bar"),
-            crumbs(source, rel),
+            Div(crumbs(source, rel),
+                Form(Input(type="hidden", name="path", value=make_key(source, rel) if rel else
+                           ("" if source == "main" else source + ":")),
+                     Button("↻ Reindex this folder", cls="btn", type="submit",
+                            title="Check this folder and everything under it for added, changed or removed files"),
+                     action="/reindex", method="post", cls="reidx"),
+                cls="crumbrow"),
             Section(H2(f"Folders ({len(dirs)})"), folders) if dirs else "",
             Section(H2(f"Files ({total})" + (" matching" if filtered else "") +
                        (" in this folder and below" if recursive else "")),
@@ -2782,7 +2886,8 @@ def glob_escape(s: str) -> str:
 def app_factory() -> FastHTML:
     """Entry point for `--reload`, which re-imports this module in a subprocess."""
     return create_app(os.environ.get("MEDIA_NOTES_ROOT", "."), watch=os.environ.get("MEDIA_NOTES_WATCH") == "1",
-                      watch_delay=float(os.environ.get("MEDIA_NOTES_WATCH_DELAY", "10")))
+                      watch_delay=float(os.environ.get("MEDIA_NOTES_WATCH_DELAY", "10")),
+                      rescan_every=float(os.environ.get("MEDIA_NOTES_RESCAN_EVERY", "0")))
 
 
 def main():
@@ -2792,6 +2897,8 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--reload", action="store_true", help="restart when app.py changes")
     ap.add_argument("--no-watch", action="store_true", help="don't watch the media folders for changes")
+    ap.add_argument("--rescan-every", type=float, default=0, metavar="MINUTES",
+                    help="also re-index everything this often, e.g. for a network share (default off)")
     ap.add_argument("--watch-delay", type=float, default=10, metavar="SECONDS",
                     help="update the index once files have been quiet this long (default 10)")
     args = ap.parse_args()
@@ -2800,16 +2907,20 @@ def main():
         ap.error(f"not a directory: {root}")
     if not 0.1 <= args.watch_delay <= 600:
         ap.error("--watch-delay must be between 0.1 and 600 seconds")
+    if args.rescan_every and not 1 <= args.rescan_every <= 10080:
+        ap.error("--rescan-every must be between 1 and 10080 minutes (a week)")
     import uvicorn
     print(f"media-notes: serving {root} on http://{args.host}:{args.port}")
     if args.reload:
         os.environ["MEDIA_NOTES_ROOT"] = str(root)
         os.environ["MEDIA_NOTES_WATCH"] = "0" if args.no_watch else "1"
         os.environ["MEDIA_NOTES_WATCH_DELAY"] = str(args.watch_delay)
+        os.environ["MEDIA_NOTES_RESCAN_EVERY"] = str(args.rescan_every)
         uvicorn.run("app:app_factory", factory=True, host=args.host, port=args.port, reload=True,
                     reload_dirs=[str(APP_DIR)], reload_includes=["app.py"], app_dir=str(APP_DIR))
     else:
-        uvicorn.run(create_app(root, watch=not args.no_watch, watch_delay=args.watch_delay),
+        uvicorn.run(create_app(root, watch=not args.no_watch, watch_delay=args.watch_delay,
+                               rescan_every=args.rescan_every),
                     host=args.host, port=args.port)
 
 

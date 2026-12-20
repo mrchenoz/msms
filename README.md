@@ -93,8 +93,28 @@ While the app runs, it watches every folder under the media root, all the way do
 - **Targeted:** a changed file, note or sidecar re-indexes just that item. A folder added, renamed or deleted triggers the normal scan, which only looks at names, sizes and dates and re-reads only what changed.
 - **Never rebuilt from scratch:** `.media-notes/index.db` is updated in place, never deleted.
 - **Rescan** on the home page is still there if you ever want to force a check. The home page says "watching for changes" when the watcher is running.
-- **Not seen:** changes made by *another computer* to a network share (SMB or NFS) mounted on the Pi. inotify only sees local changes. Local disks and USB drives are fine. For a network share, press **Rescan**.
+- **Not seen:** changes made by *another computer* to a network share (SMB or NFS) mounted on the Pi. inotify only sees local changes. Local disks and USB drives are fine. For a network share, use **Reindex this folder**, a script, or `--rescan-every` (see below).
 - If the system can't watch (see the Pi note on watch limits), the app falls back to a rescan every 10 minutes and the home page says so. Start with `--no-watch` to turn watching off.
+
+### Reindex on demand
+
+You don't have to wait for the watcher. Each of these re-checks files straight away, and only reads what changed:
+
+- **Renames, moves, deletes, tags and collections done in the app** update the index immediately, by themselves.
+- **↻ Reindex this folder**, at the right of the folder path on every folder page, re-checks that folder and everything under it. Click it after importing photos from a phone or camera. On the Home folder it checks the whole library. A message tells you how many files were added, updated or removed.
+- **Rescan** on the home page re-checks everything.
+- **From a script**, for example at the end of an import or sync script, or from cron:
+
+  ```bash
+  curl -X POST http://raspberrypi.local:8000/api/reindex
+  ```
+
+  ```bash
+  curl -X POST "http://raspberrypi.local:8000/api/reindex?path=photos/2026"
+  ```
+
+  It answers with JSON such as `{"ok": true, "added": 12, "updated": 0, "removed": 1, ...}`. `path` can be a folder or a single file; a path that no longer exists re-checks the nearest folder above it.
+- **On a timer**: `--rescan-every 30` re-checks everything every 30 minutes, which suits a network share that the watcher can't see.
 
 > [!note] Why SQLite and not JSON
 > The index is a cache you can always rebuild; the real data is your files, the Markdown notes and their YAML frontmatter, which stay plain text for Obsidian. SQLite suits the cache: it updates one row at a time instead of rewriting a whole file on every change, gives full-text search (FTS5) and fast sorting without loading everything into memory, and won't corrupt if the Pi loses power mid-write. Changing fields are already stored as JSON inside it (each note's frontmatter), so new properties need no schema change.
