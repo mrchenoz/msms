@@ -12,6 +12,7 @@ requirements = [
     { name = "send2trash", specifier = ">=1.8" },
     { name = "starlette", specifier = ">=0.39" },
     { name = "uvicorn", specifier = ">=0.30" },
+    { name = "watchfiles", specifier = ">=0.21" },
 ]
 
 [[package]]

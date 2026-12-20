@@ -162,7 +162,8 @@ media_info(source, relpath, sig, width, height, duration, codec)
 
 - On start: walk all sources, upsert rows where `mtime` or `size` changed, delete rows for missing files.
 - A "Rescan" button in the UI and `POST /rescan` do the same on demand.
-- File watching (`watchfiles`) is a later milestone, not v0.
+- File watching (`watchfiles`) is a later milestone, not v0. Added in v2: a background thread watches every source recursively (inotify), debounces for 1.5 s, re-indexes just the changed items, and falls back to the stat-only scan when folders change. If watching fails it rescans every 10 minutes. `--no-watch` turns it off.
+- `index.db` is a persistent cache, updated in place and never deleted by the app. Files and frontmatter remain the source of truth; only media info is unique to the index, and it can be read again.
 - Never hash file contents during scan. Large media on a Pi makes that too slow.
 
 ## 8. Configuration
@@ -234,7 +235,7 @@ UI requirements:
 ### v2: manage and polish
 
 > [!note] Progress
-> Done so far: Manage mode on folder pages and "Manage this file" on item pages. Rename and move files and folders, with sidecars and `.vtt` subtitles moving too, and `[[links]]`, embeds and collection `items:` rewritten. Delete goes to the **system trash** via `send2trash` (the user's choice, replacing `.media-notes/trash/`, which is now only the fallback). Never overwrites. Moves are rolled back if one fails part-way. Still to do: upload, live rescan, shared password, saved searches as collections.
+> Done so far: Manage mode on folder pages and "Manage this file" on item pages. Rename and move files and folders, with sidecars and `.vtt` subtitles moving too, and `[[links]]`, embeds and collection `items:` rewritten. Delete goes to the **system trash** via `send2trash` (the user's choice, replacing `.media-notes/trash/`, which is now only the fallback). Never overwrites. Moves are rolled back if one fails part-way. Live rescan with `watchfiles` is done (see section 7). Still to do: upload, shared password, saved searches as collections.
 
 - Upload by drag and drop into the current folder.
 - Rename and move media, updating the sidecar and any links that pointed to it.

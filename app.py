@@ -9,6 +9,7 @@
 #   "pillow>=10",
 #   "pyyaml>=6",
 #   "send2trash>=1.8",
+#   "watchfiles>=0.21",
 # ]
 # ///
 """media-notes: browse, play and annotate a folder of media and Markdown notes.
@@ -27,6 +28,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sys
 import sqlite3
 import subprocess
 import threading
@@ -644,6 +646,7 @@ class Library:
         self._write_lock = threading.Lock()
         self.resolver = Resolver([])
         self.last_scan: dict = {}
+        self.watch: dict = {"state": "off"}
         with self.conn() as c:
             c.executescript(SCHEMA)
 
@@ -793,6 +796,110 @@ class Library:
                     else:
                         self._upsert(c, source, rel, info, row["id"] if row else None)
             self._resolve_links()
+
+    # -- watching for changes made outside the app
+
+    def _locate(self, path: str) -> tuple[str, str] | None:
+        """(source, rel) for an absolute path in a source; None if outside, hidden or ignored."""
+        p, best = Path(path), None
+        for src in self.cfg.sources.values():
+            if p.is_relative_to(src.path) and (best is None or len(src.path.parts) > len(best.path.parts)):
+                best = src
+        if best is None:
+            return None
+        parts = p.relative_to(best.path).parts
+        if not parts or any(s.startswith(".") for s in parts) or \
+                any(is_ignored(self.cfg, "/".join(parts[:i + 1])) for i in range(len(parts))):
+            return None
+        return best.name, "/".join(parts)
+
+    def changed_keys(self, paths) -> list[str] | None:
+        """Keys to re-index for these changed paths, or None when a (stat-only) scan is the safer choice."""
+        if len(paths) > 300:
+            return None
+        keys: set[str] = set()
+        c = self.conn()
+        for path in paths:
+            loc = self._locate(path)
+            if loc is None:
+                continue
+            source, rel = loc
+            p = Path(path)
+            if p.is_dir():
+                return None  # a folder appeared or was moved in: its files sent no events
+            suffix = PurePosixPath(rel).suffix.lower()
+            if suffix == ".md" and not (source == "main" and rel.startswith(SIDECAR_DIR + "/")):
+                base = rel[:-3]
+                if PurePosixPath(base).suffix.lower() in EXT_KIND:  # a sidecar: re-index its media
+                    if not (self.cfg.sources[source].path / base).exists():
+                        return None  # orphaned sidecar becomes a page; let the scan sort it out
+                    keys.add(make_key(source, base))
+                else:
+                    keys.add(make_key(source, rel))
+            elif suffix in EXT_KIND:
+                if not p.exists() and Path(path + ".md").exists():
+                    return None  # media gone, its sidecar is now a page
+                keys.add(make_key(source, rel))
+            elif not p.exists():
+                prefix = rel + "/"
+                if c.execute("SELECT 1 FROM items WHERE source=? AND substr(relpath, 1, ?)=? LIMIT 1",
+                             (source, len(prefix), prefix)).fetchone():
+                    return None  # an indexed folder was removed or renamed
+            elif source == "main" and rel.startswith(SIDECAR_DIR + "/"):
+                return None
+        return sorted(keys)
+
+    def apply_changes(self, paths) -> dict:
+        """Bring the index up to date after files changed on disk."""
+        with self._write_lock:  # wait for any rename or move the app is doing
+            keys = self.changed_keys(paths)
+            if keys is None:
+                with self._scan_lock:
+                    s = self._scan()
+                result = dict(mode="scan", count=s["added"] + s["updated"] + s["removed"])
+            else:
+                if keys:
+                    self.refresh(keys)
+                result = dict(mode="files", count=len(keys))
+        self.watch["last"] = dict(result, at=time.time())
+        return result
+
+    def start_watcher(self, fallback_minutes: int = 10):
+        """Watch every source in a background thread (inotify on Linux, so idle costs nothing)."""
+        self.watch["stop"] = stop = threading.Event()
+
+        def run():
+            roots = [s.path for s in self.cfg.sources.values() if s.path.is_dir()]
+            roots = [str(r) for r in roots if not any(o != r and r.is_relative_to(o) for o in roots)]
+            try:
+                import watchfiles
+                self.watch["state"] = "watching"
+                for changes in watchfiles.watch(*roots, watch_filter=lambda _c, p: self._locate(p) is not None,
+                                                debounce=1500, stop_event=stop, raise_interrupt=False):
+                    try:
+                        self.apply_changes({p for _, p in changes})
+                    except Exception as e:  # keep watching; the next scan will catch up
+                        print(f"media-notes: couldn't apply changes: {e}", file=sys.stderr)
+                if stop.is_set():
+                    return
+            except Exception as e:
+                print(f"media-notes: file watching unavailable ({e}); "
+                      f"rescanning every {fallback_minutes} min instead", file=sys.stderr)
+            self.watch["state"] = "polling"
+            while not stop.wait(fallback_minutes * 60):
+                try:
+                    with self._write_lock, self._scan_lock:
+                        s = self._scan()
+                    self.watch["last"] = dict(mode="scan", count=s["added"] + s["updated"] + s["removed"],
+                                              at=time.time())
+                except Exception as e:
+                    print(f"media-notes: rescan failed: {e}", file=sys.stderr)
+
+        threading.Thread(target=run, daemon=True, name="watcher").start()
+
+    def stop_watcher(self):
+        if self.watch.get("stop"):
+            self.watch["stop"].set()
 
     def _delete(self, c, item_id: int):
         for sql in ("DELETE FROM items WHERE id=?", "DELETE FROM tags WHERE item_id=?",
@@ -1707,11 +1814,13 @@ document.addEventListener('keydown', e => {
 
 # ---------------------------------------------------------------- app
 
-def create_app(root: str | Path, scan: bool = True) -> FastHTML:
+def create_app(root: str | Path, scan: bool = True, watch: bool = False) -> FastHTML:
     cfg = load_config(root)
     lib = Library(cfg)
     if scan:
         lib.scan()
+    if watch:
+        lib.start_watcher()
     app = FastHTML(default_hdrs=False, sess_cls=None, secret_key="unused", canonical=False, title=cfg.title,
                    hdrs=(Meta(charset="utf-8"), Meta(name="viewport", content="width=device-width, initial-scale=1"),
                          Style(CSS), Script(src="/static/htmx.min.js", defer=True), Script(NotStr(JS))))
@@ -1926,6 +2035,8 @@ def create_app(root: str | Path, scan: bool = True) -> FastHTML:
                       Div(Button("Rescan", cls="btn", hx_post="/rescan", hx_target="#scan", hx_swap="innerHTML"),
                           Span(f"{s.get('total', 0)} items indexed" + (f" in {s['seconds']}s" if s else ""),
                                id="scan", cls="mut"),
+                          Span({"watching": "· watching for changes", "polling": "· rescanning every 10 min"}
+                               .get(lib.watch["state"], ""), cls="mut"),
                           Span("· ffmpeg not found: video posters off" if not lib.ffmpeg else "", cls="mut"),
                           cls="row", style="margin:.6rem 0"),
                       H2("Recent"), grid(recent),
@@ -2664,7 +2775,7 @@ def glob_escape(s: str) -> str:
 
 def app_factory() -> FastHTML:
     """Entry point for `--reload`, which re-imports this module in a subprocess."""
-    return create_app(os.environ.get("MEDIA_NOTES_ROOT", "."))
+    return create_app(os.environ.get("MEDIA_NOTES_ROOT", "."), watch=os.environ.get("MEDIA_NOTES_WATCH") == "1")
 
 
 def main():
@@ -2673,6 +2784,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="bind address; use 0.0.0.0 for LAN access")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--reload", action="store_true", help="restart when app.py changes")
+    ap.add_argument("--no-watch", action="store_true", help="don't watch the media folders for changes")
     args = ap.parse_args()
     root = Path(args.root).expanduser().resolve()
     if not root.is_dir():
@@ -2681,10 +2793,11 @@ def main():
     print(f"media-notes: serving {root} on http://{args.host}:{args.port}")
     if args.reload:
         os.environ["MEDIA_NOTES_ROOT"] = str(root)
+        os.environ["MEDIA_NOTES_WATCH"] = "0" if args.no_watch else "1"
         uvicorn.run("app:app_factory", factory=True, host=args.host, port=args.port, reload=True,
                     reload_dirs=[str(APP_DIR)], reload_includes=["app.py"], app_dir=str(APP_DIR))
     else:
-        uvicorn.run(create_app(root), host=args.host, port=args.port)
+        uvicorn.run(create_app(root, watch=not args.no_watch), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

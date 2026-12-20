@@ -80,8 +80,22 @@ uv run app.py sample-root --port 8080 --reload      # restart when app.py change
 ```
 
 - The default bind is `127.0.0.1:8000`. Other devices can only connect with `--host 0.0.0.0`. There's no login, so keep it on your home network and never forward the port to the internet.
-- The first run creates `.media-notes/` inside the media folder (index, thumbnails, optional config). Delete it whenever you like: the next start rebuilds it.
-- Press **Rescan** on the home page (or `POST /rescan`) after adding files.
+- The first run creates `.media-notes/` inside the media folder (index, thumbnails, settings, optional config). It's kept between runs and only changed files are re-read, so start-up stays quick. Deleting it is safe, since the next start rebuilds the index and thumbnails, but you lose your saved filters (`settings.yaml`) and need to run **Read media info** again.
+- Changes you make outside the app (copying, renaming or deleting files in a file manager, editing notes in Obsidian) show up by themselves within a couple of seconds. See [Watching for changes](#watching-for-changes).
+
+## Watching for changes
+
+While the app runs, it watches every folder under the media root, all the way down, and keeps the index up to date.
+
+- **Cheap:** it uses the operating system's change notifications (inotify on Linux, the Pi included), so nothing is polled and an idle server uses next to no CPU. Bursts of changes, such as copying a folder of photos, are gathered up for 1.5 seconds and handled together.
+- **Targeted:** a changed file, note or sidecar re-indexes just that item. A folder added, renamed or deleted triggers the normal scan, which only looks at names, sizes and dates and re-reads only what changed.
+- **Never rebuilt from scratch:** `.media-notes/index.db` is updated in place, never deleted.
+- **Rescan** on the home page is still there if you ever want to force a check. The home page says "watching for changes" when the watcher is running.
+- **Not seen:** changes made by *another computer* to a network share (SMB or NFS) mounted on the Pi. inotify only sees local changes. Local disks and USB drives are fine. For a network share, press **Rescan**.
+- If the system can't watch (see the Pi note on watch limits), the app falls back to a rescan every 10 minutes and the home page says so. Start with `--no-watch` to turn watching off.
+
+> [!note] Why SQLite and not JSON
+> The index is a cache you can always rebuild; the real data is your files, the Markdown notes and their YAML frontmatter, which stay plain text for Obsidian. SQLite suits the cache: it updates one row at a time instead of rewriting a whole file on every change, gives full-text search (FTS5) and fast sorting without loading everything into memory, and won't corrupt if the Pi loses power mid-write. Changing fields are already stored as JSON inside it (each note's frontmatter), so new properties need no schema change.
 
 ## Running without the internet
 
@@ -256,6 +270,12 @@ Collection `query:` keys: `tags`, `kind` (one or a list), `name` (words, `-word`
 - Target a Pi 4 or 5 on 64-bit Raspberry Pi OS (Bookworm or later, which ships Python 3.11; `uv` downloads 3.12+ for you).
 - Keep media on an SSD or USB drive, not the SD card. The index and thumbnails live beside the media in `.media-notes/`, so they land on the faster drive too.
 - Scans never read file contents. They only look at names, sizes and modification times. On a laptop, 10,000 files index in under a second on the first run and about a third of a second after that, using about 70 MB. Expect a Pi to be several times slower but well inside the one-minute target.
+- Watching uses one inotify watch per folder. Recent Raspberry Pi OS kernels set the limit from the RAM, and never below 8,192, which covers most libraries. Check it with `cat /proc/sys/fs/inotify/max_user_watches`. If you have more folders than that, raise it:
+
+  ```bash
+  echo fs.inotify.max_user_watches=131072 | sudo tee /etc/sysctl.d/90-inotify.conf && sudo sysctl --system
+  ```
+
 - Thumbnails are made on first view, two at a time, and cached in `.media-notes/thumbs/`. The first visit to a big folder fills in gradually.
 - No transcoding: browsers play what they can. MP4 (H.264/AAC) and WebM play everywhere. MKV often won't, so its page offers **Download** and **Open in VLC**.
 - To start on boot, a user service is enough. `--offline` stops start-up stalling if the network isn't up yet; do the one-off setup above first. Adjust the paths and save this as `~/.config/systemd/user/msms.service`:

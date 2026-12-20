@@ -864,3 +864,65 @@ def test_res_and_duration_labels():
     assert app_mod.res_label(3840, 2160) == "4K" and app_mod.res_label(1080, 1920) == "1080p"
     assert app_mod.res_label(1280, 720) == "720p" and app_mod.res_label(None, 5) == ""
     assert app_mod.duration_label(6.2) == "0:06" and app_mod.duration_label(3725) == "1:02:05"
+
+
+# ---------------------------------------------------------------- watching
+
+def test_changed_keys_maps_paths(lib_root):
+    lib = app_mod.Library(app_mod.load_config(lib_root))
+    lib.scan()
+    ck = lambda *rels: lib.changed_keys([str(lib_root / r) for r in rels])  # noqa: E731
+    # media, pages and sidecars map to the item they belong to
+    assert ck("clips/bondi-beach.mp4", "notes/trip-plan.md") == ["clips/bondi-beach.mp4", "notes/trip-plan.md"]
+    assert ck("clips/bondi-beach.mp4.md") == ["clips/bondi-beach.mp4"]
+    # hidden, the app's own data folder, subtitles and other files are ignored
+    assert ck(".media-notes/index.db", "clips/.x.mp4.swp", "clips/bondi-beach.en.vtt", "notes/todo.txt") == []
+    # folders, and a removed indexed folder, need a scan
+    assert ck("photos") is None
+    shutil.rmtree(lib_root / "audio")
+    assert ck("audio") is None
+    # a deleted file that was never indexed doesn't
+    assert ck("gone.txt") == []
+    # media removed while its sidecar stays: the sidecar becomes a page, so scan
+    (lib_root / "clips/bondi-beach.mp4").unlink()
+    assert ck("clips/bondi-beach.mp4") is None
+
+
+def test_apply_changes_updates_index(lib_root):
+    lib = app_mod.Library(app_mod.load_config(lib_root))
+    lib.scan()
+    shutil.copy(lib_root / "photos/uluru.webp", lib_root / "photos/kata-tjuta.webp")
+    (lib_root / "notes/trip-plan.md").write_text("# Trip\n\nSee [[kata-tjuta]] #nt\n")
+    assert lib.apply_changes([str(lib_root / "photos/kata-tjuta.webp"),
+                              str(lib_root / "notes/trip-plan.md")])["mode"] == "files"
+    assert lib.item("photos/kata-tjuta.webp")["kind"] == "image"
+    assert lib.backlinks(lib.item("photos/kata-tjuta.webp")["id"])
+    shutil.move(lib_root / "photos", lib_root / "pictures")
+    assert lib.apply_changes([str(lib_root / "photos"), str(lib_root / "pictures")])["mode"] == "scan"
+    assert lib.item("pictures/uluru.webp") and not lib.item("photos/uluru.webp")
+
+
+def test_watcher_picks_up_new_files(lib_root):
+    pytest.importorskip("watchfiles")
+    lib = app_mod.Library(app_mod.load_config(lib_root))
+    lib.scan()
+    lib.start_watcher()
+    try:
+        time.sleep(0.5)  # let inotify set up
+        (lib_root / "clips/deep/er").mkdir(parents=True)
+        time.sleep(2.5)
+        shutil.copy(lib_root / "photos/uluru.webp", lib_root / "clips/deep/er/rock.webp")
+        for _ in range(100):
+            if lib.item("clips/deep/er/rock.webp"):
+                break
+            time.sleep(0.1)
+        assert lib.item("clips/deep/er/rock.webp"), lib.watch
+        (lib_root / "clips/deep/er/rock.webp").unlink()
+        for _ in range(100):
+            if not lib.item("clips/deep/er/rock.webp"):
+                break
+            time.sleep(0.1)
+        assert not lib.item("clips/deep/er/rock.webp")
+        assert lib.watch["state"] == "watching"
+    finally:
+        lib.stop_watcher()
