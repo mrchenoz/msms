@@ -279,7 +279,7 @@ query:
 Collection `query:` keys: `tags`, `kind` (one or a list), `name` (words, `-word` to exclude), `days` (modified within) and `sort` (`name-asc`, `date-desc`, `size-desc` and so on).
 
 > [!note] Where media info lives
-> Media info is kept in `.media-notes/index.db`, not in your media folders. Video and audio need `ffprobe`, which comes with `ffmpeg` (`sudo apt install ffmpeg`). Without it only pictures are read. If you delete `.media-notes/`, run **Read media info** again.
+> Media info is kept in `.media-notes/index.db`, not in your media folders. Video and audio need `ffprobe`, which comes with `ffmpeg` (`sudo apt install ffmpeg`). Without it only pictures are read. Opening a file's page reads its info on the spot if it isn't stored yet, so the button is only needed to fill in List view for the whole library. Without `ffprobe`, a video's page still shows its resolution and length, taken from the browser's player. If you delete `.media-notes/`, run **Read media info** again.
 
 ## Keyboard
 

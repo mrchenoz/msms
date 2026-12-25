@@ -999,3 +999,18 @@ def test_reindex_button_on_folder_pages(client, lib_root):
     assert r.headers["location"].startswith("/browse/?msg=")
     assert client.post("/reindex", data={"path": "photos"},
                        headers={"Origin": "http://evil.example"}).status_code == 403
+
+
+@pytest.mark.skipif(not shutil.which("ffprobe"), reason="needs ffprobe")
+def test_item_page_reads_media_info_on_first_view(client):
+    lib = client.app.state.lib
+    assert lib.media_info(lib.item("clips/bondi-beach.mp4")) is None
+    page = client.get("/item/clips/bondi-beach.mp4").text
+    assert "320×180 · 180p · 0:06" in page and 'id="playerinfo"' not in page
+    assert lib.media_info(lib.item("clips/bondi-beach.mp4"))["width"] == 320  # stored for next time
+    assert "800×500" in client.get("/item/photos/sunset.jpg").text
+
+
+def test_item_page_without_ffprobe_asks_the_player(client):
+    client.app.state.lib.ffprobe = None
+    assert 'id="playerinfo"' in client.get("/item/clips/bondi-beach.mp4").text

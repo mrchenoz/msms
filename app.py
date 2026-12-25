@@ -1037,6 +1037,26 @@ class Library:
             (row["source"], row["relpath"])).fetchone()
         return dict(r) if r else None
 
+    def read_media_info(self, row) -> dict | None:
+        """Stored info for one item, reading it from the file now (header only) if it isn't stored yet."""
+        mi = self.media_info(row)
+        if mi or row["kind"] not in MEDIA_KINDS or (row["kind"] != "image" and not self.ffprobe):
+            return mi
+        sp = safe_path(self.cfg, make_key(row["source"], row["relpath"]))
+        if not sp:
+            return None
+        try:  # a short limit: the page is waiting. A slow or locked file is tried again next time.
+            info = (probe_image(sp[2]) if row["kind"] == "image" else probe_av(self.ffprobe, sp[2], timeout=5)) or {}
+            c = self.conn()
+            with c:
+                c.execute("INSERT OR REPLACE INTO media_info SELECT source, relpath, size || ':' || mtime, ?, ?, ?, ?"
+                          " FROM items WHERE source=? AND relpath=?",
+                          (info.get("width"), info.get("height"), info.get("duration"), info.get("codec"),
+                           row["source"], row["relpath"]))
+        except Exception:
+            return None
+        return self.media_info(row)
+
     def info_counts(self) -> tuple[int, int]:
         c = self.conn()
         total = c.execute("SELECT COUNT(*) FROM items WHERE kind IN ('video','image','audio')").fetchone()[0]
@@ -1592,10 +1612,10 @@ def probe_image(path: Path) -> dict:
         return {"width": w, "height": h, "codec": (im.format or "").lower() or None}
 
 
-def probe_av(ffprobe: str, path: Path) -> dict | None:
+def probe_av(ffprobe: str, path: Path, timeout: float = 60) -> dict | None:
     """Width, height, duration and codec via ffprobe; None if it can't read the file."""
     out = subprocess.run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
-                         capture_output=True, timeout=60, stdin=subprocess.DEVNULL, check=False)
+                         capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
     if out.returncode != 0:
         return None
     data = json.loads(out.stdout or b"{}")
@@ -1813,6 +1833,21 @@ document.addEventListener('change', e => {
   if (e.target.matches('input.pick, #pickall')) manageUpdate();
 });
 document.addEventListener('input', e => { if (e.target.matches('input.mname')) e.target.dataset.touched = '1'; });
+document.addEventListener('DOMContentLoaded', () => {  // resolution and length from the player, if the server had none
+  const out = document.getElementById('playerinfo'), v = document.querySelector('.media video');
+  if (!out || !v) return;
+  const show = () => {
+    const w = v.videoWidth, h = v.videoHeight, short = Math.min(w, h);
+    if (!w || !h) return;
+    const bits = [w + '×' + h, short >= 2000 ? '4K' : short >= 1400 ? '1440p' : short + 'p'];
+    if (isFinite(v.duration)) {
+      const t = Math.round(v.duration), hh = Math.floor(t / 3600), mm = Math.floor(t % 3600 / 60), ss = String(t % 60).padStart(2, '0');
+      bits.push(hh ? hh + ':' + String(mm).padStart(2, '0') + ':' + ss : mm + ':' + ss);
+    }
+    out.textContent = bits.join(' · ') + ' · ';
+  };
+  v.readyState >= 1 ? show() : v.addEventListener('loadedmetadata', show);
+});
 document.addEventListener('focusin', e => {  // select the name but not the extension, like a file manager
   const t = e.target;
   if (!t.matches || !t.matches('input.mname') || t.dataset.touched) return;
@@ -2744,11 +2779,13 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
         prev, nxt, suffix = neighbours(row, in_key)
         meta = json.loads(row["meta_json"] or "{}")
         facts = [f"{human_size(row['size'])}", time.strftime("%Y-%m-%d", time.localtime(row["mtime"]))]
-        mi = lib.media_info(row)
+        mi = lib.read_media_info(row)
         if mi:
             facts = [x for x in (f"{mi['width']}×{mi['height']}" if mi.get("width") else "",
                                  res_label(mi.get("width"), mi.get("height")) if row["kind"] == "video" else "",
                                  duration_label(mi.get("duration")), (mi.get("codec") or "").upper()) if x] + facts
+        # without ffprobe, the browser's player fills in the resolution and length (see JS)
+        ask_player = row["kind"] == "video" and not (mi and mi.get("width"))
         if meta.get("date"):
             facts.insert(0, f"date {meta['date']}")
         if meta.get("rating"):
@@ -2760,7 +2797,7 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                           cls="pager"),
                       Figure(player, cls="media", style="margin:0"), hint,
                       H1(row["title"]),
-                      Div(Span(" · ".join(facts), cls="mut"), A("Download", href=src + "?dl=1"),
+                      Div(Span(Span(id="playerinfo") if ask_player else "", " · ".join(facts), cls="mut"), A("Download", href=src + "?dl=1"),
                           A("Open in VLC", href="vlc://" + absurl) if row["kind"] != "image" else "", cls="row"),
                       tag_panel(row), collection_panel(row),
                       Div(render_md(row["body"], key), cls="note") if (row["body"] or "").strip() else "",
