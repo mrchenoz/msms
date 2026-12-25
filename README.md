@@ -240,6 +240,8 @@ Each folder page has a **Filter by name** box and a **sort** menu at the top, ab
 - **Type** shows Video, Picture, Audio, Doc (a Markdown note) or Collection, with the file format beside it (MP4, MKV, JPG …). Sorting by type groups them, then by format.
 - In **List** view, click a column heading (Name, Type, Tags, Size, Modified) to sort by it, and click again to reverse.
 - Your List or Grid choice and your sort are remembered in this browser as you move between folders.
+- In **Grid** view, **−** and **+** make the thumbnails smaller or larger, in five steps. Tag and collection pages have the same buttons, and the size is remembered in this browser.
+- The **search page** has the same List and Grid views. List adds the folder and the matching text under each name. Results start with the best match; use the sort menu or click a column heading to change that.
 
 ### Saved filters
 

@@ -327,6 +327,7 @@ def file_format(row) -> str:
     ext = PurePosixPath(row["relpath"]).suffix.lstrip(".")
     return ext.upper() if ext else ""
 MAX_ROWS = 2000
+MAX_HITS = 500  # shown on the search page; it redraws as you type
 
 
 def natural_key(s: str) -> list:
@@ -1539,20 +1540,32 @@ class Library:
         return [c for c in self.query(kinds=["collection"], order="i.title")
                 if any(r is not None and r["id"] == item_id for r, _ in self.collection_members(c))]
 
-    def search(self, q: str, kind: str = "", tag: str = "", limit: int = 200) -> list:
+    def search(self, q: str, kind: str = "", tag: str = "", limit: int = 200) -> list[dict]:
+        """Best matches first, as dicts with `tags`, media info (m_*) and a text snippet (`snip`)."""
         words = re.findall(r"\w+", q)
         tsql, targs = self.tag_filter_sql(norm_tags(tag))
         ksql, kargs = (" AND i.kind=?", [kind]) if kind in ALL_KINDS else ("", [])
-        if not words:
-            if not (tsql or ksql):
-                return []
-            return self.conn().execute(f"SELECT i.*, '' AS snip FROM items i WHERE 1=1{tsql}{ksql}"
-                                       f" ORDER BY i.title LIMIT {limit}", targs + kargs).fetchall()
-        match = " ".join('"' + w.replace('"', '""') + '"*' for w in words)
-        return self.conn().execute(
-            "SELECT i.*, snippet(items_fts, 1, char(2), char(3), '…', 14) AS snip FROM items_fts f"
-            f" JOIN items i ON i.id=f.rowid WHERE items_fts MATCH ?{tsql}{ksql}"
-            f" ORDER BY bm25(items_fts, 5.0, 1.0, 2.0) LIMIT {limit}", [match] + targs + kargs).fetchall()
+        cols = ("i.*, (SELECT group_concat(tag, char(31)) FROM tags t WHERE t.item_id=i.id) AS tagstr,"
+                " m.width AS m_width, m.height AS m_height, m.duration AS m_duration")
+        info = (" LEFT JOIN media_info m ON m.source=i.source AND m.relpath=i.relpath"
+                " AND m.sig = i.size || ':' || i.mtime")
+        if words:
+            match = " ".join('"' + w.replace('"', '""') + '"*' for w in words)
+            found = self.conn().execute(
+                f"SELECT {cols}, snippet(items_fts, 1, char(2), char(3), '…', 14) AS snip FROM items_fts f"
+                f" JOIN items i ON i.id=f.rowid{info} WHERE items_fts MATCH ?{tsql}{ksql}"
+                f" ORDER BY bm25(items_fts, 5.0, 1.0, 2.0) LIMIT {limit}", [match] + targs + kargs)
+        elif tsql or ksql:
+            found = self.conn().execute(f"SELECT {cols}, '' AS snip FROM items i{info} WHERE 1=1{tsql}{ksql}"
+                                        f" ORDER BY i.title LIMIT {limit}", targs + kargs)
+        else:
+            return []
+        out = []
+        for r in found:
+            d = dict(r)
+            d["tags"] = sorted(d.pop("tagstr").split("\x1f")) if d["tagstr"] else []
+            out.append(d)
+        return out
 
     # -- thumbnails
 
@@ -1748,6 +1761,10 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .folders a span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folders img{width:20px;height:20px;flex:none}
 .folders a:hover,.rows a:hover{text-decoration:none;border-color:var(--acc)}.folders a:focus,.rows a:focus{outline:3px solid var(--acc);outline-offset:1px}
 .files.grid{grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:.6rem}
+.grid.sized{grid-template-columns:repeat(auto-fill,minmax(min(var(--thumb,130px),100%),1fr))}
+.seg button{font:inherit;min-width:2.4rem;padding:.25rem .7rem;border:0;background:var(--card);color:var(--fg);cursor:pointer}
+.seg button+button{border-left:1px solid var(--bd)}.seg button:disabled{color:var(--mut);opacity:.45;cursor:default}
+.bar>p{margin:0}
 .rows{list-style:none;padding:0;margin:0;border:1px solid var(--bd);border-radius:8px;overflow:hidden;background:var(--card)}
 .rows li+li{border-top:1px solid var(--bd)}
 .rows a,.rows .head{display:grid;grid-template-columns:56px minmax(0,1fr) 7.5rem minmax(0,10rem) 5.5rem 6.5rem;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
@@ -1813,11 +1830,29 @@ a.tag{display:inline-block;padding:.05rem .5rem;border-radius:999px;border:1px s
 a.linkcard{display:block;border:1px solid var(--bd);border-left:4px solid var(--acc);border-radius:6px;padding:.4rem .7rem;margin:.4rem 0;color:var(--fg);background:var(--bg)}
 .hint{background:var(--card);border:1px solid var(--bd);border-left:4px solid #e0a000;padding:.4rem .7rem;border-radius:6px;margin:.6rem 0}
 .row{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}.btn{font:inherit;padding:.3rem .8rem;border:1px solid var(--bd);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
-.results li{margin:.6rem 0;list-style:none}.results ul{padding:0}mark{background:#ffe066;color:#000;border-radius:2px}
+mark{background:#ffe066;color:#000;border-radius:2px}
 .pager{display:flex;justify-content:space-between;margin:.6rem 0}
 """
 
 JS = """
+const SIZES = [90, 130, 180, 240, 320];  // smallest thumbnail width per step; the default is step 1
+function thumbSize(change) {
+  const saved = document.cookie.match(/(?:^|; )mn_thumb=(\\d)/);
+  let i = Math.min(saved ? +saved[1] : 1, SIZES.length - 1);
+  if (change) {
+    i = Math.max(0, Math.min(SIZES.length - 1, i + change));
+    document.cookie = 'mn_thumb=' + i + '; path=/; max-age=31536000; samesite=lax';
+  }
+  document.documentElement.style.setProperty('--thumb', SIZES[i] + 'px');
+  document.querySelectorAll('[data-size]').forEach(b => { b.disabled = +b.dataset.size < 0 ? i === 0 : i === SIZES.length - 1; });
+}
+thumbSize(0);  // runs in the head, so the grid never draws at the wrong size first
+document.addEventListener('DOMContentLoaded', () => thumbSize(0));
+document.addEventListener('htmx:afterSettle', () => thumbSize(0));
+document.addEventListener('click', e => {
+  const b = e.target.closest && e.target.closest('[data-size]');
+  if (b) thumbSize(+b.dataset.size);
+});
 function manageUpdate() {
   const f = document.getElementById('manage'); if (!f) return;
   const picked = [...document.querySelectorAll('input.pick:checked')], n = picked.length;
@@ -1974,6 +2009,28 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
 
     def grid(rows, extra: str = "") -> object:
         return Ul(*[card(r, extra) for r in rows], cls="grid") if rows else P("Nothing here yet.", cls="mut")
+
+    def size_buttons() -> object:
+        """Smaller / larger thumbnails. The browser does it (see JS) and remembers it in the mn_thumb cookie."""
+        return Div(Button("−", type="button", data_size="-1", aria_label="Smaller thumbnails", title="Smaller thumbnails"),
+                   Button("+", type="button", data_size="1", aria_label="Larger thumbnails", title="Larger thumbnails"),
+                   cls="seg size", role="group", aria_label="Thumbnail size")
+
+    def view_toggle(view: str, url, swap: dict) -> object:
+        return Div(*[A(v.title(), href=url(view=v), hx_get=url(view=v), cls="on" if v == view else "",
+                       aria_current="true" if v == view else None, **swap) for v in ("list", "grid")],
+                   cls="seg", role="group", aria_label="View")
+
+    def list_head(sort: str, url, swap: dict) -> object:
+        """The list view's heading row; click a heading to sort by it, again to reverse."""
+        def link(fld: str, label: str, cls: str = ""):
+            cur, _, d = sort.partition("-")
+            nxt = f"{fld}-{('asc' if d == 'desc' else 'desc') if cur == fld else FIRST_DIR[fld]}"
+            arrow = (" ↑" if d == "asc" else " ↓") if cur == fld else ""
+            return Span(A(label + arrow, href=url(sort=nxt), hx_get=url(sort=nxt), cls="on" if cur == fld else "",
+                          **swap), cls=cls)
+        return Div(Span(), link("name", "Name"), link("type", "Type", "c"), link("tags", "Tags", "c"),
+                   link("size", "Size", "c num"), link("date", "Modified", "c num"), cls="head")
 
     def tag_list(tags):
         return Ul(*[Li(A(f"#{t}", href=tag_url(t), cls="tag")) for t in tags], cls="tags") if tags else ""
@@ -2296,7 +2353,7 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
         return Label(Input(type="checkbox", cls="pick", name=name, value=value, form="manage", data_name=label),
                      cls="pickbox", title=f"Select {label}")
 
-    def file_row(row, show_dir: bool = False, picking: bool = False) -> object:
+    def file_row(row, show_dir: bool = False, picking: bool = False, note=None) -> object:
         key, name = row_key(row), basename(row)
         sub = []
         if row["title"] != name.rsplit(".", 1)[0] and row["title"] != name:
@@ -2305,7 +2362,8 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
             sub.append(row["dir"] + "/")
         return Li(pick("sel", key, name) if picking else "",
                   A(Div(thumb(row), cls="th"),
-                    Span(row["title"], Small(" · ".join(sub), cls="sub") if sub else "", cls="name"),
+                    Span(row["title"], Small(" · ".join(sub), cls="sub") if sub else "",
+                         Small(note, cls="sub") if note else "", cls="name"),
                     Span(TYPE_LABEL.get(row["kind"], row["kind"]),
                          Small(" " + " · ".join(x for x in (file_format(row),
                                                             res_label(row.get("m_width"), row.get("m_height"))
@@ -2421,9 +2479,9 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
 
         here = "/browse/" + qk(path)
         swap = dict(hx_target="main", hx_select="main", hx_swap="outerHTML", hx_push_url="true")
-        toggle = Div(*[A(v.title(), href=url(view=v), hx_get=url(view=v), cls="on" if v == view else "",
-                         aria_current="true" if v == view else None, **swap) for v in ("list", "grid")],
-                     cls="seg", role="group", aria_label="View")
+        toggle = view_toggle(view, url, swap)
+        if view == "grid":
+            toggle = Div(size_buttons(), toggle, cls="row")
         if managing:
             toggle = Div(A("Done", href=url(manage=""), cls="btn on", **swap), cls="row")
         elif cfg.sources[source].writable:
@@ -2444,19 +2502,11 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
             Input(type="hidden", name="manage", value="1") if managing else "",
             method="get", cls="tools", role="search")
 
-        def head_link(fld: str, label: str, cls: str = ""):
-            cur, _, d = sort.partition("-")
-            nxt = f"{fld}-{('asc' if d == 'desc' else 'desc') if cur == fld else FIRST_DIR[fld]}"
-            arrow = (" ↑" if d == "asc" else " ↓") if cur == fld else ""
-            return Span(A(label + arrow, href=url(sort=nxt), hx_get=url(sort=nxt), cls="on" if cur == fld else "",
-                          **swap), cls=cls)
-
         recursive = bool(flt and flt.recursive)
         if view == "grid":
-            files = Ul(*[card(r) for r in rows], cls="grid files")
+            files = Ul(*[card(r) for r in rows], cls="grid files sized")
         else:
-            head = Li(Div(Span(), head_link("name", "Name"), head_link("type", "Type", "c"), head_link("tags", "Tags", "c"),
-                          head_link("size", "Size", "c num"), head_link("date", "Modified", "c num"), cls="head"))
+            head = Li(list_head(sort, url, swap))
             if managing:
                 head = Li(Label(Input(type="checkbox", id="pickall", aria_label="Select all"), cls="pickbox",
                                 title="Select all"), head.children[0])
@@ -2831,7 +2881,8 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
         nested = lib.conn().execute("SELECT DISTINCT tag FROM tags WHERE tag LIKE ? ESCAPE '\\' ORDER BY tag",
                                     (t[0].replace("%", "\\%").replace("_", "\\_") + "/%",)).fetchall()
         return layout(f"#{t[0]}", H1(f"#{t[0]}"), tag_list([r[0] for r in nested]),
-                      P(f"{len(rows)} items, including nested tags.", cls="mut"), grid(rows))
+                      Div(P(f"{len(rows)} items, including nested tags.", cls="mut"), size_buttons(), cls="titlebar"),
+                      Ul(*[card(r) for r in rows], cls="grid sized"))
 
     @get("/collections")
     def collections():
@@ -2851,48 +2902,81 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
         return layout(row["title"], crumbs(row["source"], row["relpath"], last_is_file=True), flash_of(req),
                       H1(row["title"]), tag_panel(row),
                       Div(render_md(row["body"], path), cls="note") if (row["body"] or "").strip() else "",
-                      H2(f"{sum(r is not None for r, _ in members)} items"),
-                      Ul(*cards, cls="grid") if cards else P("Empty collection.", cls="mut"),
+                      Div(H2(f"{sum(r is not None for r, _ in members)} items"), size_buttons() if cards else "",
+                          cls="titlebar"),
+                      Ul(*cards, cls="grid sized") if cards else P("Empty collection.", cls="mut"),
                       backlink_section(row), manage_section(row, req))
 
     @get("/search")
     def search(req, q: str = "", kind: str = "", tag: str = ""):
-        rows = lib.search(q, kind, tag)
+        qp = req.query_params
+        target = req.headers.get("HX-Target") if req.headers.get("HX-Request") else None
 
         def snip(s: str):
             return NotStr(html.escape(s or "").replace("\x02", "<mark>").replace("\x03", "</mark>"))
 
-        results = Div(
-            P(f"{len(rows)} result{'' if len(rows) == 1 else 's'}" if (q or kind or tag) else "Type to search.", cls="mut"),
-            Ul(*[Li(A(r["title"], href=href_for(row_key(r), r["kind"])), Small(f"  {r['kind']} · {row_key(r)}"),
-                    Div(snip(r["snip"])) if r["snip"] else "") for r in rows]),
-            id="results", cls="results")
-        target = req.headers.get("HX-Target") if req.headers.get("HX-Request") else None
-        if target == "pres":
+        if target == "pres":  # the "/" palette
             if not q.strip():
                 return P("Type to search titles, notes and paths.", cls="mut")
+            rows = lib.search(q, kind, tag)
             top = rows[:12]
             return (Ul(*[Li(A(Span(r["title"]), Small(f"  {r['kind']} · {row_key(r)}"),
                               Div(snip(r["snip"]), cls="sn") if r["snip"] else "",
                               href=href_for(row_key(r), r["kind"]), cls="hit", role="option")) for r in top])
                     if top else P("No results.", cls="mut"),
-                    A(f"See all {len(rows)} results" if len(rows) > len(top) else "Open the search page",
+                    A("See all results" if len(rows) >= 200 else f"See all {len(rows)} results"
+                      if len(rows) > len(top) else "Open the search page",
                       href="/search?" + urlencode({"q": q}), cls="all"))
+
+        # The view is shared with folder pages; the sort isn't, because best match first suits a new search.
+        asked_view, sort = qp.get("view", ""), qp.get("sort", "")
+        view = asked_view if asked_view in ("grid", "list") else req.cookies.get("mn_view", load_settings(cfg).default_view)
+        view = view if view in ("grid", "list") else "list"
+        sort = sort if sort in SORTS else ""
+        rows = lib.search(q, kind, tag, limit=MAX_ROWS)
+        total = len(rows)
+        rows = (sort_rows(rows, sort) if sort else rows)[:MAX_HITS]
+
+        def url(**change) -> str:
+            params = {"q": q, "kind": kind, "tag": tag, "sort": sort, **change}
+            return "/search?" + urlencode({k: v for k, v in params.items() if v})
+
+        swap = dict(hx_target="main", hx_select="main", hx_swap="outerHTML", hx_push_url="true")
+        if not rows:
+            found = ""
+        elif view == "grid":
+            found = Ul(*[card(r) for r in rows], cls="grid files sized")
+        else:
+            found = Ul(Li(list_head(sort, url, swap)),
+                       *[file_row(r, show_dir=True, note=snip(r["snip"]) if "\x02" in (r["snip"] or "") else None)
+                         for r in rows], cls="rows")
+        count = f"{total}{'+' if total == MAX_ROWS else ''} result{'' if total == 1 else 's'}"
+        if total > MAX_HITS:
+            count += f", showing the first {MAX_HITS}"
+        results = Div(
+            Div(P(count if (q or kind or tag) else "Type to search.", cls="mut"),
+                Div(size_buttons() if view == "grid" else "", view_toggle(view, url, swap), cls="row") if rows else "",
+                cls="bar"),
+            found, id="results")
         if target == "results":
             return results
         all_tags = [r[0] for r in lib.conn().execute("SELECT DISTINCT tag FROM tags ORDER BY tag")]
+        live = dict(hx_get="/search", hx_target="#results", hx_swap="outerHTML", hx_include="closest form",
+                    hx_push_url="true")
         form = Form(
             Input(type="search", name="q", id="q", value=q, placeholder="Search", aria_label="Search", autofocus=True,
-                  hx_get="/search", hx_trigger="input changed delay:300ms, search", hx_target="#results",
-                  hx_swap="outerHTML", hx_include="closest form", hx_push_url="true"),
+                  hx_trigger="input changed delay:300ms, search", **live),
             Select(Option("Any type", value=""), *[Option(TYPE_LABEL[k], value=k, selected=(k == kind)) for k in ALL_KINDS],
-                   name="kind", aria_label="Kind", hx_get="/search", hx_target="#results", hx_swap="outerHTML",
-                   hx_include="closest form", hx_push_url="true"),
-            Select(Option("any tag", value=""), *[Option(t, value=t, selected=(t == tag)) for t in all_tags],
-                   name="tag", aria_label="Tag", hx_get="/search", hx_target="#results", hx_swap="outerHTML",
-                   hx_include="closest form", hx_push_url="true"),
-            Button("Search", cls="btn"), action="/search", method="get", cls="row")
-        return layout(f"Search: {q}" if q else "Search", H1("Search"), form, results, header_search=False)
+                   name="kind", aria_label="Type", **live),
+            Select(Option("Any tag", value=""), *[Option(t, value=t, selected=(t == tag)) for t in all_tags],
+                   name="tag", aria_label="Tag", **live),
+            Select(Option("Best match", value=""), *[Option(label, value=k, selected=k == sort) for k, label in SORTS.items()],
+                   name="sort", aria_label="Sort", **live),
+            Button("Search", cls="btn"), action="/search", method="get", cls="tools", role="search")
+        page = layout(f"Search: {q}" if q else "Search", H1("Search"), form, results, header_search=False)
+        if asked_view in ("grid", "list"):
+            page += (cookie("mn_view", asked_view, max_age=365 * 24 * 3600),)
+        return page
 
     @get("/raw/{path:path}")
     def raw(path: str, dl: str = ""):

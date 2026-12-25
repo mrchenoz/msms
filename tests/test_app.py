@@ -1014,3 +1014,37 @@ def test_item_page_reads_media_info_on_first_view(client):
 def test_item_page_without_ffprobe_asks_the_player(client):
     client.app.state.lib.ffprobe = None
     assert 'id="playerinfo"' in client.get("/item/clips/bondi-beach.mp4").text
+
+
+# ---------------------------------------------------------------- search views, thumbnail size
+
+def test_search_list_and_grid_views(client):
+    page = client.get("/search", params={"q": "beach"}).text  # list by default
+    assert 'class="rows"' in page and 'class="head"' in page and "clips/" in page
+    assert ">Video<" in page and "<mark>" in page and "data-size=" not in page
+    page = client.get("/search", params={"q": "beach", "view": "grid"}).text
+    assert 'class="grid files sized"' in page and 'class="rows"' not in page and "data-size=" in page
+    assert 'class="grid files sized"' in client.get("/search", params={"q": "beach"}).text  # remembered
+    # live typing gets only the results, in the same view
+    frag = client.get("/search", params={"q": "beach"}, headers={"HX-Request": "true", "HX-Target": "results"}).text
+    assert frag.lstrip().startswith("<div") and "sized" in frag and "<form" not in frag
+
+
+def test_search_sorting(client):
+    def order(sort):
+        page = client.get("/search", params={"kind": "image", "sort": sort, "view": "list"}).text
+        return [m for m in re.findall(r'href="/item/photos/([\w.-]+)"', page)]
+    assert order("name-asc") == ["blue-mountains.png", "sunset.jpg", "uluru.webp"]
+    assert order("name-desc") == ["uluru.webp", "sunset.jpg", "blue-mountains.png"]
+    assert order("size-desc")[0] == "sunset.jpg"
+    # headings keep the query and filters
+    page = client.get("/search", params={"q": "sunset", "kind": "image", "sort": "name-asc"}).text
+    assert "q=sunset&amp;kind=image&amp;sort=name-desc" in page
+    assert client.get("/search", params={"q": "a", "sort": "nonsense"}).status_code == 200
+
+
+def test_grid_pages_have_size_buttons(client):
+    for url in ["/browse/photos?view=grid", "/tag/family", "/collection/collections/all-photos.md"]:
+        page = client.get(url).text
+        assert "data-size=" in page and "sized" in page, url
+    assert "data-size=" not in client.get("/browse/photos?view=list").text

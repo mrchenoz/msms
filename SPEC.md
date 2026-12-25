@@ -206,6 +206,7 @@ UI requirements:
 - Works on a phone-width screen.
 - Keyboard: `/` focuses search, arrow keys move between items in a grid or collection.
 - Folder pages (added after v0): list view by default with List/Grid toggle; folders as a compact grid above files; a "Filter by name" box and a sort menu (name, modified date, size, tags; both directions); clickable column headings in list view. View and sort are remembered in cookies.
+- Search page (added after v0): the same List/Grid views and column sorting as folder pages, best match first by default. Grid pages have −/+ thumbnail size buttons, remembered in a cookie.
 - `/settings` (added after v0): saved filters (name words with `-word` exclusions, kinds, tags, size range, modified within N days, include subfolders, sort) shown as one-click buttons on folder pages, plus default view and sort. Stored in `.media-notes/settings.yaml`, written atomically. One file for the whole library, not one per folder, so media folders stay clean.
 - `/tools` (added after v0): create "Last N days" and name collections as `query` notes; read media info (Pillow for pictures, `ffprobe` for video and audio) in a background job with progress, shown in list view and on item pages. Media info is cached in `index.db`, never written beside the media.
 - Light and dark theme following the system setting.
