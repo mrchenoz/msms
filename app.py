@@ -2195,7 +2195,7 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
     @get("/")
     def home():
         c = lib.conn()
-        recent = lib.query(kinds=list(MEDIA_KINDS), limit=12, order="i.mtime DESC")
+        recent = lib.query(kinds=list(MEDIA_KINDS), limit=24, order="i.mtime DESC")
         tags = c.execute("SELECT tag, COUNT(*) n FROM tags GROUP BY tag ORDER BY n DESC, tag LIMIT 60").fetchall()
         cols = lib.query(kinds=["collection"], order="i.title")
         s = lib.last_scan

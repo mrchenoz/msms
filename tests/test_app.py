@@ -1048,3 +1048,11 @@ def test_grid_pages_have_size_buttons(client):
         page = client.get(url).text
         assert "data-size=" in page and "sized" in page, url
     assert "data-size=" not in client.get("/browse/photos?view=list").text
+
+
+def test_home_shows_24_recent(client, lib_root):
+    for i in range(30):
+        shutil.copy(lib_root / "photos/uluru.webp", lib_root / f"photos/extra{i}.webp")
+    client.app.state.lib.scan()
+    recent = client.get("/").text.split("Recent</h2>")[1].split("Tags</h2>")[0]
+    assert recent.count('class="card"') == 24
