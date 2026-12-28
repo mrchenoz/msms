@@ -247,6 +247,8 @@ Each folder page has a **Filter by name** box and a **sort** menu at the top, ab
 
 Turn on **Autoplay** under any video, or in **Settings → Playback**, to start videos as soon as you open them. It's off by default and applies to every device that uses this library. If the browser won't allow sound yet, the video starts muted; use the player's speaker button to turn the sound on.
 
+**Start muted**, beside it, opens every video with the sound off. Ticking it also mutes the video you're watching. Press `M` to turn the sound on for one video.
+
 ### Saved filters
 
 **Settings** (top menu) lets you save combinations, such as "videos over 500 MB, newest first, including subfolders". Each saved filter appears as a button above every folder; click it to apply, and **All** to clear it. A filter can combine:

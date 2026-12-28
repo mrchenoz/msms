@@ -449,6 +449,7 @@ class Settings:
     default_view: str = "list"
     default_sort: str = "name-asc"
     autoplay: bool = False
+    start_muted: bool = False
     filters: list[SavedFilter] = field(default_factory=list)
 
     def filter(self, fid: str) -> SavedFilter | None:
@@ -467,7 +468,7 @@ def load_settings(cfg: Config) -> Settings:
     raw = raw if isinstance(raw, dict) else {}
     st = Settings(default_view=raw.get("default_view") if raw.get("default_view") in ("list", "grid") else "list",
                   default_sort=raw.get("default_sort") if raw.get("default_sort") in SORTS else "name-asc",
-                  autoplay=raw.get("autoplay") is True)
+                  autoplay=raw.get("autoplay") is True, start_muted=raw.get("start_muted") is True)
     seen = set()
     for d in raw.get("filters") or []:
         f = SavedFilter.from_dict(d)
@@ -480,7 +481,7 @@ def load_settings(cfg: Config) -> Settings:
 def save_settings(cfg: Config, st: Settings):
     """Atomic write: temp file in the same folder, then rename."""
     data = {"default_view": st.default_view, "default_sort": st.default_sort,
-            "autoplay": st.autoplay, "filters": [f.to_dict() for f in st.filters]}
+            "autoplay": st.autoplay, "start_muted": st.start_muted, "filters": [f.to_dict() for f in st.filters]}
     path = cfg.data_dir / "settings.yaml"
     tmp = path.with_name(f".settings.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(SETTINGS_HEADER + yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
@@ -1897,6 +1898,10 @@ document.addEventListener('DOMContentLoaded', () => {  // autoplay, if it's on i
     if (err.name === 'NotAllowedError') { v.muted = true; v.play().catch(() => {}); }
   });
 });
+document.addEventListener('change', e => {  // "Start muted" also applies to the video you're watching
+  const v = document.querySelector('.media video');
+  if (v && e.target.name === 'start_muted') { v.muted = e.target.checked; playerNote(v.muted ? 'Muted' : 'Sound on'); }
+});
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 function playerNote(text) {  // a brief label over the player
   const box = document.querySelector('.media'); if (!box) return;
@@ -2781,19 +2786,23 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                 A("Cancel", href="/settings") if f.id else "", cls="row"),
             method="post", action="/settings/filter", cls="form", id="new")
 
-    def autoplay_toggle(on: bool, label: str) -> object:
-        """Saves as soon as it's clicked. Used on Settings and under each video."""
-        return Label(Input(type="checkbox", name="autoplay", value="1", checked=on, autocomplete="off",
-                           hx_post="/settings/autoplay", hx_trigger="change", hx_swap="none"), label, cls="switch")
+    SWITCHES = ("autoplay", "start_muted")
 
-    @app.route("/settings/autoplay", methods=["POST"])
-    async def save_autoplay(req):
+    def switch(name: str, on: bool, label: str) -> object:
+        """A setting that saves as soon as it's clicked. Used on Settings and under each video."""
+        return Label(Input(type="checkbox", name=name, value="1", checked=on, autocomplete="off",
+                           hx_post=f"/settings/switch/{name}", hx_trigger="change", hx_swap="none"), label, cls="switch")
+
+    @app.route("/settings/switch/{name}", methods=["POST"])
+    async def save_switch(req, name: str):
         if bad := cross_site(req):
             return bad
-        on = (await req.form()).get("autoplay") == "1"
+        if name not in SWITCHES:
+            return not_found()
+        on = (await req.form()).get(name) == "1"
         with settings_lock:
             st = load_settings(cfg)
-            st.autoplay = on
+            setattr(st, name, on)
             save_settings(cfg, st)
         return Response(status_code=204)
 
@@ -2825,8 +2834,10 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                       saved,
                       H2(f"Edit “{editing.name}”" if editing else "New filter"), filter_form(editing, all_tags),
                       H2("Defaults"), defaults,
-                      H2("Playback"), autoplay_toggle(st.autoplay, "Play videos automatically when I open them"),
-                      P("Saved straight away. The same switch is under every video.", cls="mut"))
+                      H2("Playback"),
+                      Div(switch("autoplay", st.autoplay, "Play videos automatically when I open them")),
+                      Div(switch("start_muted", st.start_muted, "Start videos muted")),
+                      P("Saved straight away. The same switches are under every video.", cls="mut"))
 
     def back_to_settings():
         return RedirectResponse("/settings", status_code=303)
@@ -2920,8 +2931,9 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                 tracks.append(f'<track kind="subtitles" src="/raw/{qk(make_key(row["source"], rel))}"'
                               f' srclang="{html.escape(lang[:8])}" label="{html.escape(lang)}"'
                               f'{" default" if not tracks else ""}>')
-            autoplay = load_settings(cfg).autoplay
-            player = NotStr(f'<video controls preload="metadata" playsinline{" data-autoplay" if autoplay else ""} src="{src}">{"".join(tracks)}</video>')
+            st = load_settings(cfg)
+            flags = (" data-autoplay" if st.autoplay else "") + (" muted" if st.start_muted else "")
+            player = NotStr(f'<video controls preload="metadata" playsinline{flags} src="{src}">{"".join(tracks)}</video>')
         elif row["kind"] == "audio":
             player = NotStr(f'<audio controls preload="metadata" src="{src}"></audio>')
         else:
@@ -2953,7 +2965,8 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                       H1(row["title"]),
                       Div(Span(Span(id="playerinfo") if ask_player else "", " · ".join(facts), cls="mut"), A("Download", href=src + "?dl=1"),
                           A("Open in VLC", href="vlc://" + absurl) if row["kind"] != "image" else "",
-                          autoplay_toggle(autoplay, "Autoplay") if row["kind"] == "video" else "", cls="row"),
+                          switch("autoplay", st.autoplay, "Autoplay") if row["kind"] == "video" else "",
+                          switch("start_muted", st.start_muted, "Start muted") if row["kind"] == "video" else "", cls="row"),
                       tag_panel(row), collection_panel(row),
                       Div(render_md(row["body"], key), cls="note") if (row["body"] or "").strip() else "",
                       backlink_section(row), manage_section(row, req))

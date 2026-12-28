@@ -1063,13 +1063,13 @@ def test_autoplay_setting(client, lib_root):
     tag = lambda: re.search(r"<video[^>]*>", client.get(url).text).group(0)  # noqa: E731
     assert "data-autoplay" not in tag()  # off by default
     client.post("/settings/defaults", data={"default_view": "grid"})
-    assert client.post("/settings/autoplay", data={"autoplay": "1"}).status_code == 204
+    assert client.post("/settings/switch/autoplay", data={"autoplay": "1"}).status_code == 204
     assert "data-autoplay" in tag()
     assert app_mod.load_settings(app_mod.load_config(lib_root)).default_view == "grid"  # others kept
     client.post("/settings/defaults", data={"default_view": "list"})
     assert "data-autoplay" in tag()  # saving defaults doesn't turn it off
-    assert client.post("/settings/autoplay", data={}, headers={"Origin": "http://evil.example"}).status_code == 403
-    client.post("/settings/autoplay", data={})  # an unticked box sends nothing
+    assert client.post("/settings/switch/autoplay", data={}, headers={"Origin": "http://evil.example"}).status_code == 403
+    client.post("/settings/switch/autoplay", data={})  # an unticked box sends nothing
     assert "data-autoplay" not in tag()
     assert 'name="autoplay"' in client.get("/settings").text
     assert 'name="autoplay"' not in client.get("/item/photos/sunset.jpg").text
@@ -1079,3 +1079,15 @@ def test_shortcut_list_on_every_page(client):
     for url in ["/", "/browse/photos", "/search", "/item/clips/bondi-beach.mp4"]:
         page = client.get(url).text
         assert page.count('id="help"') == 1 and "Keyboard shortcuts" in page, url
+
+
+def test_start_muted_setting(client):
+    url = "/item/clips/bondi-beach.mp4"
+    tag = lambda: re.search(r"<video[^>]*>", client.get(url).text).group(0)  # noqa: E731
+    assert " muted" not in tag()
+    client.post("/settings/switch/autoplay", data={"autoplay": "1"})
+    assert client.post("/settings/switch/start_muted", data={"start_muted": "1"}).status_code == 204
+    assert " muted" in tag() and "data-autoplay" in tag()  # the two are independent
+    client.post("/settings/switch/start_muted", data={})
+    assert " muted" not in tag() and "data-autoplay" in tag()
+    assert client.post("/settings/switch/filters", data={"filters": "1"}).status_code == 404
