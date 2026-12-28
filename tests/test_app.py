@@ -1073,3 +1073,9 @@ def test_autoplay_setting(client, lib_root):
     assert "data-autoplay" not in tag()
     assert 'name="autoplay"' in client.get("/settings").text
     assert 'name="autoplay"' not in client.get("/item/photos/sunset.jpg").text
+
+
+def test_shortcut_list_on_every_page(client):
+    for url in ["/", "/browse/photos", "/search", "/item/clips/bondi-beach.mp4"]:
+        page = client.get(url).text
+        assert page.count('id="help"') == 1 and "Keyboard shortcuts" in page, url

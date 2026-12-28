@@ -1766,7 +1766,12 @@ main{max-width:1100px;margin:0 auto;padding:1rem}h1{font-size:1.6rem;margin:.3re
 .grid.sized{grid-template-columns:repeat(auto-fill,minmax(min(var(--thumb,130px),100%),1fr))}
 .seg button{font:inherit;min-width:2.4rem;padding:.25rem .7rem;border:0;background:var(--card);color:var(--fg);cursor:pointer}
 .seg button+button{border-left:1px solid var(--bd)}.seg button:disabled{color:var(--mut);opacity:.45;cursor:default}
-.bar>p{margin:0}.switch{display:inline-flex;gap:.4rem;align-items:center;min-height:2rem;cursor:pointer}.switch input{width:1.1rem;height:1.1rem;accent-color:var(--acc)}
+.bar>p{margin:0}.media{position:relative}
+dialog#help{width:min(44rem,94vw);padding:0;border:1px solid var(--bd);border-radius:10px;background:var(--card);color:var(--fg);box-shadow:0 20px 50px rgba(0,0,0,.35)}dialog#help::backdrop{background:rgba(0,0,0,.45)}
+#help .inner{padding:1rem 1.3rem 1.3rem}#help h2{margin:0}#help .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(17rem,100%),1fr));gap:1rem 2rem;margin-top:.8rem}#help section h2{font-size:1rem;color:var(--mut)}
+#help ul{list-style:none;margin:.4rem 0 0;padding:0}#help li{display:grid;grid-template-columns:7rem 1fr;gap:.6rem;padding:.25rem 0}#help kbd{font-size:.85rem;margin-right:.25rem}
+.pnote{position:absolute;top:1rem;left:50%;transform:translateX(-50%);padding:.3rem .9rem;border-radius:999px;background:rgba(0,0,0,.75);color:#fff;font-weight:600;pointer-events:none;opacity:0;transition:opacity .2s}.pnote.show{opacity:1}
+.switch{display:inline-flex;gap:.4rem;align-items:center;min-height:2rem;cursor:pointer}.switch input{width:1.1rem;height:1.1rem;accent-color:var(--acc)}
 .rows{list-style:none;padding:0;margin:0;border:1px solid var(--bd);border-radius:8px;overflow:hidden;background:var(--card)}
 .rows li+li{border-top:1px solid var(--bd)}
 .rows a,.rows .head{display:grid;grid-template-columns:56px minmax(0,1fr) 7.5rem minmax(0,10rem) 5.5rem 6.5rem;gap:.7rem;align-items:center;padding:.3rem .6rem;color:var(--fg);border:1px solid transparent}
@@ -1892,6 +1897,59 @@ document.addEventListener('DOMContentLoaded', () => {  // autoplay, if it's on i
     if (err.name === 'NotAllowedError') { v.muted = true; v.play().catch(() => {}); }
   });
 });
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+function playerNote(text) {  // a brief label over the player
+  const box = document.querySelector('.media'); if (!box) return;
+  let n = box.querySelector('.pnote');
+  if (!n) { n = document.createElement('div'); n.className = 'pnote'; n.setAttribute('role', 'status'); box.append(n); }
+  n.textContent = text; n.classList.add('show');
+  clearTimeout(playerNote.t); playerNote.t = setTimeout(() => n.classList.remove('show'), 900);
+}
+function toggleFullscreen(v) {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (v.requestFullscreen) v.requestFullscreen().catch(() => {});
+  else if (v.webkitEnterFullscreen) v.webkitEnterFullscreen();  // iPhone and iPad
+}
+function toggleSubtitles(v) {
+  const all = [...v.textTracks], on = all.find(t => t.mode === 'showing');
+  if (!all.length) { playerNote('No subtitles'); return; }
+  if (on) { v.lastTrack = on; on.mode = 'disabled'; } else (v.lastTrack || all[0]).mode = 'showing';
+  playerNote(on ? 'Subtitles off' : 'Subtitles on');
+}
+document.addEventListener('keydown', e => {  // player keys, and ? for the list of shortcuts
+  const v = document.querySelector('.media video, .media audio'), t = e.target, help = document.getElementById('help');
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  if (t.matches && t.matches('input:not([type=checkbox]),textarea,select,[contenteditable]')) return;
+  if (e.key === '?' && help) {
+    e.preventDefault();
+    if (help.open) help.close(); else if (!document.querySelector('dialog[open]')) help.showModal();
+    return;
+  }
+  if (!v || document.querySelector('dialog[open]')) return;
+  const k = e.key.toLowerCase(), film = v.tagName === 'VIDEO';
+  if (k === ' ' || k === 'k') {
+    // a focused button, tick box or the player itself already does something with Space
+    if (k === ' ' && t.matches && t.matches('button,input,summary,video,audio')) return;
+    if (!e.repeat) { if (v.paused) v.play().catch(() => {}); else v.pause(); }
+  } else if (k === 'j' || k === 'l') {
+    const by = k === 'j' ? -10 : 10, end = isFinite(v.duration) ? v.duration : Infinity;
+    v.currentTime = Math.max(0, Math.min(end, v.currentTime + by));
+    playerNote(by < 0 ? '− 10 s' : '+ 10 s');
+  } else if (k === 'm') {
+    if (!e.repeat) { v.muted = !v.muted; playerNote(v.muted ? 'Muted' : 'Sound on'); }
+  } else if (k === 'f' && film) {
+    if (!e.repeat) toggleFullscreen(v);
+  } else if (k === 'c' && film) {
+    if (!e.repeat) toggleSubtitles(v);
+  } else if (/^[0-9]$/.test(k)) {
+    if (isFinite(v.duration)) { v.currentTime = v.duration * k / 10; playerNote(k * 10 + '%'); }
+  } else if (k === '<' || k === '>') {
+    const next = k === '>' ? SPEEDS.find(x => x > v.playbackRate) : SPEEDS.filter(x => x < v.playbackRate).pop();
+    if (next) v.playbackRate = next;
+    playerNote(v.playbackRate + '×');
+  } else return;
+  e.preventDefault();
+});
 document.addEventListener('focusin', e => {  // select the name but not the extension, like a file manager
   const t = e.target;
   if (!t.matches || !t.matches('input.mname') || t.dataset.touched) return;
@@ -1917,6 +1975,8 @@ document.addEventListener('click', e => {
   if (b) { e.preventDefault(); openPalette(); return; }
   const d = document.getElementById('palette');
   if (d && e.target === d) d.close();  // click on the backdrop
+  const h = document.getElementById('help');
+  if (h && (e.target === h || e.target.closest('#help .close'))) h.close();
 });
 document.addEventListener('keydown', e => {
   const d = document.getElementById('palette');
@@ -1931,6 +1991,7 @@ document.addEventListener('keydown', e => {
     } else if (e.key === 'Enter' && i >= 0) { e.preventDefault(); location.href = hits[i].href; }
     return;
   }
+  if (document.querySelector('#help[open]')) return;
   const t = e.target, typing = t.matches && t.matches('input,textarea,select,[contenteditable]');
   if ((e.key === '/' && !typing) || (e.key === 'k' && (e.ctrlKey || e.metaKey))) {
     const q = document.getElementById('q');  // the search page has its own box
@@ -2003,7 +2064,22 @@ def create_app(root: str | Path, scan: bool = True, watch: bool = False, watch_d
                        Div(id="pres", role="listbox", aria_label="Results"),
                        Div(Span(Kbd("↑"), Kbd("↓"), " move"), Span(Kbd("Enter"), " open"),
                            Span(Kbd("Esc"), " close"), cls="keys"),
-                       id="palette", aria_label="Search"))
+                       id="palette", aria_label="Search"),
+                help_dialog())
+
+    def help_dialog() -> object:
+        def table(title: str, rows):
+            return Section(H2(title), Ul(*[Li(Span(*[Kbd(k) for k in keys]), Span(what)) for keys, what in rows]))
+        return Dialog(Div(
+            Div(H2("Keyboard shortcuts"), Button("Close", type="button", cls="btn close"), cls="titlebar"),
+            Div(table("Video and audio", [
+                    (["Space", "K"], "Play or pause"), (["J", "L"], "Back or forward 10 seconds"),
+                    (["0 – 9"], "Jump to 0% – 90%"), (["<", ">"], "Slower or faster"), (["M"], "Mute"),
+                    (["C"], "Subtitles"), (["F"], "Full screen")]),
+                table("Everywhere", [
+                    (["/"], "Search"), (["←", "→"], "Previous or next file"), (["↑", "↓", "←", "→"], "Move around a folder"),
+                    (["Enter"], "Open"), (["Esc"], "Close a window"), (["?"], "Show or hide this list")]), cls="cols"),
+            cls="inner"), id="help", aria_label="Keyboard shortcuts")
 
     def thumb(row) -> object:
         key = row_key(row)

@@ -291,6 +291,20 @@ Collection `query:` keys: `tags`, `kind` (one or a list), `name` (words, `-word`
 
 - `/` (or `Ctrl+K`, `⌘K` on a Mac) opens search in the middle of the screen, from any page. Results appear as you type; `↑` `↓` pick one, `Enter` opens it, and `Enter` with nothing picked opens the full search page with kind and tag filters. `Esc` closes it. On a phone, tap **Search** in the top bar.
 - Arrow keys move between cards in a grid.
+- On a video or audio page:
+
+  | Key | Action |
+  |---|---|
+  | `Space` or `K` | Play or pause |
+  | `J` / `L` | Back or forward 10 seconds |
+  | `0` to `9` | Jump to 0% to 90% |
+  | `<` / `>` | Slower or faster (0.25× to 2×) |
+  | `M` | Mute or unmute |
+  | `C` | Subtitles on or off (video) |
+  | `F` | Full screen (video) |
+
+- `?` shows the list of shortcuts on any page.
+
 - On an item page, `←` and `→` go to the previous and next item in the folder, or in the collection you opened it from.
 
 ## Raspberry Pi notes

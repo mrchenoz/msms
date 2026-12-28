@@ -204,7 +204,7 @@ UI requirements:
 
 - Server-rendered HTML with HTMX partial updates. No SPA.
 - Works on a phone-width screen.
-- Keyboard: `/` focuses search, arrow keys move between items in a grid or collection.
+- Keyboard: `/` focuses search, arrow keys move between items in a grid or collection. Player pages (added after v0): `Space`/`K` play/pause, `J`/`L` ±10 s, `0`-`9` jump, `<`/`>` speed, `M` mute, `C` subtitles, `F` full screen. `?` lists the shortcuts on any page.
 - Folder pages (added after v0): list view by default with List/Grid toggle; folders as a compact grid above files; a "Filter by name" box and a sort menu (name, modified date, size, tags; both directions); clickable column headings in list view. View and sort are remembered in cookies.
 - Search page (added after v0): the same List/Grid views and column sorting as folder pages, best match first by default. Grid pages have −/+ thumbnail size buttons, remembered in a cookie.
 - `/settings` (added after v0): saved filters (name words with `-word` exclusions, kinds, tags, size range, modified within N days, include subfolders, sort) shown as one-click buttons on folder pages, plus default view and sort, and an autoplay switch (also under each video). Stored in `.media-notes/settings.yaml`, written atomically. One file for the whole library, not one per folder, so media folders stay clean.
