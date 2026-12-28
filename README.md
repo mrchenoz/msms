@@ -243,6 +243,10 @@ Each folder page has a **Filter by name** box and a **sort** menu at the top, ab
 - In **Grid** view, **−** and **+** make the thumbnails smaller or larger, in five steps. Tag and collection pages have the same buttons, and the size is remembered in this browser.
 - The **search page** has the same List and Grid views. List adds the folder and the matching text under each name. Results start with the best match; use the sort menu or click a column heading to change that.
 
+### Autoplay
+
+Turn on **Autoplay** under any video, or in **Settings → Playback**, to start videos as soon as you open them. It's off by default and applies to every device that uses this library. If the browser won't allow sound yet, the video starts muted; use the player's speaker button to turn the sound on.
+
 ### Saved filters
 
 **Settings** (top menu) lets you save combinations, such as "videos over 500 MB, newest first, including subfolders". Each saved filter appears as a button above every folder; click it to apply, and **All** to clear it. A filter can combine:

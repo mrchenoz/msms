@@ -1056,3 +1056,20 @@ def test_home_shows_24_recent(client, lib_root):
     client.app.state.lib.scan()
     recent = client.get("/").text.split("Recent</h2>")[1].split("Tags</h2>")[0]
     assert recent.count('class="card"') == 24
+
+
+def test_autoplay_setting(client, lib_root):
+    url = "/item/clips/bondi-beach.mp4"
+    tag = lambda: re.search(r"<video[^>]*>", client.get(url).text).group(0)  # noqa: E731
+    assert "data-autoplay" not in tag()  # off by default
+    client.post("/settings/defaults", data={"default_view": "grid"})
+    assert client.post("/settings/autoplay", data={"autoplay": "1"}).status_code == 204
+    assert "data-autoplay" in tag()
+    assert app_mod.load_settings(app_mod.load_config(lib_root)).default_view == "grid"  # others kept
+    client.post("/settings/defaults", data={"default_view": "list"})
+    assert "data-autoplay" in tag()  # saving defaults doesn't turn it off
+    assert client.post("/settings/autoplay", data={}, headers={"Origin": "http://evil.example"}).status_code == 403
+    client.post("/settings/autoplay", data={})  # an unticked box sends nothing
+    assert "data-autoplay" not in tag()
+    assert 'name="autoplay"' in client.get("/settings").text
+    assert 'name="autoplay"' not in client.get("/item/photos/sunset.jpg").text
